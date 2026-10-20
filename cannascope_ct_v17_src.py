@@ -81,7 +81,7 @@ ProductV5 = v5.ProductV5
 # PDF cover/metadata (via APP_NAME). Bump THIS ONLY on a version change: the report number AND the
 # run-folder number RESTART at 1 for each new release (per-version sequence; see allocate_run), so a
 # fresh release begins at "#1" and the version is always in the title.
-SOFTWARE_VERSION = "17.5.1"
+SOFTWARE_VERSION = "18.8.0"
 # Version label shown on the report cover, in output filenames, and in the footer. DERIVED from
 # SOFTWARE_VERSION so the cover/footer can never drift from the real version (a prior bug shipped a
 # "V17.5.0" footer on a 17.5.1 build).
@@ -329,7 +329,7 @@ SELF_IMPROVE_LOG = os.path.join(OUT_DIR, "Self-Improvement Log.json")
 # stamped AND every UNSTAMPED legacy-ledger record then becomes stale and is re-evaluated by the
 # `audit-cache` subcommand. (The existing legacy ledger is entirely unstamped, so all of it is a
 # re-eval candidate — which is exactly the pre-V16 concern: records skipped before newer logic.)
-ANALYSIS_VERSION = "17.3.1"   # 17.3.1: B-1 cannabinoid field-mapping fix (Analytics legend THCA=9.0 misread)
+ANALYSIS_VERSION = "18.8.0"   # 18.8.0: OCR column-stack guard (source contradiction vs parser error); ombudsman over-limit products separated from the passing table and the categorical safety claim removed; pre-publication integrity gate.
                               # BUMP on any detection-logic change (product-type guardrail, potency
                               # math, microbial bound handling, limit selection, self-audit categories,
                               # multi-product per-product isolation). The clean-ledger is stamped with
@@ -497,8 +497,12 @@ ORAL_TOPICAL = ("edible", "gummy", "gummies", "tincture", "topical", "capsule",
                 "tablet", "lozenge", "beverage", "drink", "syrup", "sublingual",
                 "suppository", "patch", "cream", "balm", "lotion", "troche",
                 "softgel", "chocolate", " mint")
+# "briq" is Curaleaf's vape-device brand ("Select Elite Briq All In One Disposable",
+# "Select Legacy Series Briq 2"). Three such records are registered DOSAGE-FORM
+# "Usable Marijuana" at 87.17-90.55% Total THC and were reaching non-infused-flower
+# analysis. No cannabis strain is named "Briq", so the token is safe.
 VAPE_KEYWORDS = ("vape", "vaporizer", "cartridge", "cart", "disposable", "pod",
-                 "510", "all-in-one", "aio", "pax")
+                 "510", "all-in-one", "aio", "pax", "briq")
 CONCENTRATE_KEYWORDS = ("rosin", "resin", "wax", "shatter", "badder", "budder",
                         "crumble", "sauce", "diamond", "distillate", "kief", "dab",
                         "hash", "live")
@@ -833,6 +837,65 @@ def _hay(p):
     return f"{p.dosage_form} {p.product_name}".lower()
 
 
+# CONCENTRATE_KEYWORDS is matched as a bare SUBSTRING elsewhere, which produces a demonstrated
+# FALSE POSITIVE IN THE OPPOSITE DIRECTION: "Hash Plant" is a genuine flower strain, and 74
+# flower-form registry products carry it ("Hash Plant Flower I 25230", "M Hash Plant 23258"),
+# so real flower was being classified as `extract` and dropped out of flower analysis entirely.
+# These matchers use word boundaries and exclude the "hash plant" strain.
+_CONC_NAME_RX = re.compile(
+    r"\brosin\b|\bresin\b|\bwax\b|\bshatter\b|\bbadder\b|\bbudder\b|\bcrumble\b|"
+    r"\bsauce\b|\bdiamonds?\b|\bdistillate\b|\bkief\b|\bdab\b|\bhashish\b|"
+    r"\bhash\s*hole\b|\bhash\s*rosin\b|\bbubble\s*hash\b|\blive\s+(?:resin|rosin|hash)\b",
+    re.I)
+
+
+def _name_says_concentrate(name):
+    """True when the product NAME indicates a concentrate, with the 'Hash Plant' strain excluded."""
+    return bool(_CONC_NAME_RX.search(name or ""))
+
+
+# "'fused" / "’fused" / bare "fused" are producer elisions of "infused" (e.g. Brix
+# "Hella Jelly 1g 'fused Pre Roll"). \b prevents matching inside words such as "confused".
+_FUSED_ELISION_RX = re.compile(r"[’']\s*fused\b|\bfused\b")
+
+
+# ── V18.3: OFFICIAL-DOSAGE-FORM classification ───────────────────────────────────────────────────
+# product_category() checked VAPE_KEYWORDS and CONCENTRATE_KEYWORDS against the product NAME only,
+# never against the official DOSAGE-FORM. Demonstrated effect on the live registry: 136 products
+# whose registered form literally reads "Vape Cartridge" / "Vaporizer Cartridge" / "Vape Pen" fell
+# through to "other" because their NAME carried no vape token, and "Select Grind" / "Cone 3 Pack"
+# (flower) likewise fell to "other". The official form is the STRONGEST evidence available and must
+# be read first. These three matchers cover only unambiguous forms; the broad DCP catch-all
+# "Extracts, sprays, tinctures or oils" is deliberately NOT matched here, so its long-standing
+# ORAL_TOPICAL -> "other" routing is unchanged.
+_FORM_VAPE_RX = re.compile(r"vape|vaporiz|vaporizor|cartridge|\bcart\b|e-?cig", re.I)
+_FORM_CONC_RX = re.compile(r"concentrate|\bkief\b|^\s*hash\s*$|\bwax\b|shatter|\brosin\b|"
+                           r"\bresin\b|distillate|oil\s*syringe|pure\s*oil|\brso\b|"
+                           r"\bsyringe\b|extract\s+for\s+inhalation", re.I)
+_FORM_FLOWER_RX = re.compile(r"\bflower\b|usable\s+marijuana|plant\s+material|raw\s+material|"
+                             r"\bshake\b|\bbud\b|\bsmalls\b|\bgrind\b|\bcones?\b|"
+                             r"pre-?\s?rolls?|prerolls?|\bjoint\b|\bblunt\b", re.I)
+
+
+_NAME_NONFLOWER_FORM_RX = re.compile(
+    r"\bbriq\b|\bdisposable\b|\ball[\s-]?in[\s-]?one\b|\baio\b|\bcart(?:ridge)?\b|"
+    r"\bvape\b|\bvaporizer\b|\bpod\b|\brso\b|\b510\b", re.I)
+
+
+def _flower_evidence_contradicted(p, name, form) -> bool:
+    """True when a tentative ORDINARY-FLOWER classification is contradicted by stronger or
+    conflicting official evidence, so the record must be HELD for product-type review rather than
+    analyzed (or ranked) as ordinary flower. Never used to assert a different type."""
+    if _NAME_NONFLOWER_FORM_RX.search(name or ""):
+        return True
+    if _name_says_concentrate(name or ""):
+        return True
+    # Registry-attested solvent extraction on a flower dosage form.
+    if (getattr(p, "solvents_used_reg", "") or "").strip().lower() == "yes":
+        return True
+    return False
+
+
 def product_category(p) -> str:
     """Classify into 'flower' | 'infused' | 'extract' | 'other'. Vapes / extracts
     are kept STRICTLY separate from infused flower products. The result is memoized
@@ -850,20 +913,48 @@ def product_category(p) -> str:
     if any(k in form for k in ORAL_TOPICAL):
         cat = "other"
     else:
-        preroll = any(k in name for k in PREROLL_KEYWORDS)
+        preroll = any(k in name for k in PREROLL_KEYWORDS) or bool(
+            re.search(r"pre-?\s?rolls?|prerolls?|\bcones?\b", form, re.I))
+
         # INFUSED flower product = a flower-format item with added concentrate:
         # anything that says "infused", or a pre-roll/joint/blunt that also carries
         # a concentrate marker (hash hole, diamond/rosin/resin/live-infused pre-roll).
-        if ("infused" in name
+        #
+        # V18.2 FIX (two demonstrated defects):
+        #  (a) The infused test read the PRODUCT NAME ONLY and ignored the OFFICIAL DOSAGE FORM.
+        #      Registry form "Marijuana Mix Infused" therefore did not make a product infused.
+        #  (b) Producers elide "infused" to "'fused", so "infused" in name was False for
+        #      "Hella Jelly 1g 'fused Pre Roll".
+        #  Net effect: four Brix "'fused Pre Roll" products officially registered
+        #  DOSAGE-FORM "Marijuana Mix Infused" fell through `preroll -> flower` and were analyzed
+        #  as ORDINARY NON-INFUSED FLOWER at 38.5-40.7% Total THC, i.e. reported as implausibly
+        #  potent dry flower when they are lawfully-potent infused prerolls.
+        #  The official form now outranks the name, and the elision is recognized.
+        if ("infused" in name or "infused" in form or _FUSED_ELISION_RX.search(name)
                 or (preroll and any(k in name for k in
                                     ("hash", "rosin", "resin", "diamond", "live", "kief")))):
             cat = "infused"
         elif any(k in name for k in VAPE_KEYWORDS):
             cat = "extract"
-        elif any(k in name for k in CONCENTRATE_KEYWORDS):
+        # OFFICIAL FORM (V18.3): an unambiguous registered vape/concentrate form outranks the
+        # remaining NAME heuristics, but is checked AFTER the infused test above so that an
+        # explicitly infused product keeps the conservative "infused" label.
+        elif _FORM_VAPE_RX.search(form) or _FORM_CONC_RX.search(form):
             cat = "extract"
-        elif any(k in form for k in FLOWER_FORM) or any(k in name for k in FLOWER_FORM) or preroll:
-            cat = "flower"
+        elif _name_says_concentrate(name):
+            cat = "extract"
+        elif (_FORM_FLOWER_RX.search(form) or any(k in form for k in FLOWER_FORM)
+                or any(k in name for k in FLOWER_FORM) or preroll):
+            # V18.3: a tentative ordinary-flower classification is WITHHELD when other evidence
+            # contradicts it, so the record never reaches non-infused-flower plausibility/cap logic
+            # and is never ranked among verified ordinary flower. It goes to a REVIEW QUEUE instead
+            # of being forced into a type. Signals (any one is enough to HOLD, none reclassifies):
+            #   * the product name indicates a vape/concentrate/infused item, or
+            #   * the registry itself reports SOLVENTS USED = Yes for a flower dosage form -- only
+            #     120 of 16,567 flower-form registry rows (0.7%) carry that, versus 4,732 of 11,829
+            #     concentrate/vape-form rows (40%), and the flower-form ones are overwhelmingly
+            #     mis-registered infused prerolls and vapes.
+            cat = "typeconflict" if _flower_evidence_contradicted(p, name, form) else "flower"
         elif "extract for inhalation" in form or "concentrate" in form:
             cat = "extract"
         else:
@@ -879,6 +970,162 @@ def is_noninfused_flower(p) -> bool:
 
 def is_infused(p) -> bool:
     return product_category(p) == "infused"
+
+
+def is_type_conflict_held(p) -> bool:
+    """Tentatively flower, but contradicted by other evidence -> HELD for product-type review.
+    Excluded from ordinary-flower analysis, plausibility logic, caps and all flower rankings."""
+    return product_category(p) == "typeconflict"
+
+
+# ══ V18: MARKET-STATUS MODEL (legal gating evidence) ══════════════════════════════════════════════
+# WHY THIS EXISTS. CT's adult-use Total-THC caps are prohibitions on a cannabis establishment's SALE
+# TO CONSUMERS. The statute expressly excepts "the sale of medical cannabis products between cannabis
+# establishments and the sale of cannabis to qualifying patients, qualifying out-of-state patients,
+# caregivers and qualifying out-of-state caregivers" (PA 26-100 p.131 subdiv.(16); prior law PA 26-8
+# p.156 subdiv.(14)). It follows that a COA showing >35% Total THC on flower is NOT, by itself,
+# evidence of a statutory violation: adult-use eligibility must be independently established.
+#
+# WHAT THE AUTHORITY IS. Per DCP "Notice to Hybrid Retailers Re: Medical vs. Recreational
+# Classification" (2024-01-05): BioTrack classified products "recreational"/"medical" based on TYPE
+# AND POTENCY, but "the official market designation for a product is assigned on the Brand
+# Registration Certificate", and "[p]roducts that technically qualify for sale in the adult-use
+# market may be registered as Medical Only in compliance with an approved Medical Preservation Plan."
+# So potency can NEVER imply market, and registry presence can never imply adult-use eligibility.
+#
+# WHAT IS AVAILABLE. DCP's 2026-09-30 BioTrack update removed the potency-DERIVED classification
+# column from BioTrack, but the PUBLIC CT Brand Registry retains its certificate-based "Market"
+# column. Measured 2026-10-19 on the live registry (36,568 rows): Market is 100% populated, including
+# all 395 products registered 2026-10-01..2026-10-19 (390 dual-market, 5 medical-only). There is NO
+# "Adult-Use Only" value in the data, so ADULT_USE_CONFIRMED is unreachable and is never asserted.
+# See _V18_LEGAL_AUDIT/02_REGISTRY_MARKET_AND_CLASSIFICATION_AUDIT.md.
+MARKET_STATUS_MEDICAL_ONLY = "MEDICAL_ONLY_CONFIRMED"
+MARKET_STATUS_DUAL         = "DUAL_MARKET_CONFIRMED"
+MARKET_STATUS_HISTORICAL   = "HISTORICAL_STATUS_ONLY"
+MARKET_STATUS_UNKNOWN      = "UNKNOWN_MARKET_STATUS"
+MARKET_STATUS_CONFLICT     = "CONFLICTING_STATUS_REQUIRES_REVIEW"
+
+# Raw registry values -> normalized status. Both the hyphenated and unhyphenated spellings of the
+# dual-market value occur in the live data (19,205 and 4 rows respectively on 2026-10-19).
+_MARKET_VALUE_MAP = {
+    "both medical marijuana and adult-use cannabis": MARKET_STATUS_DUAL,
+    "both medical marijuana and adult use cannabis": MARKET_STATUS_DUAL,
+    "medical marijuana only": MARKET_STATUS_MEDICAL_ONLY,
+    "legacy": MARKET_STATUS_HISTORICAL,
+}
+
+MARKET_STATUS_AUTHORITY = ("CT Brand Registry (data.ct.gov egd5-wb6r) “Market” column, which reflects the "
+                           "DCP BRAND REGISTRATION CERTIFICATE designation (DCP Notice to Hybrid Retailers, "
+                           "2024-01-05). DCP GUIDANCE — not an adopted regulation.")
+
+
+def market_status(p):
+    """Normalized market designation for `p`, from the OFFICIAL registry field only.
+
+    Never inferred from potency, product name, or registry presence. Returns one of the
+    MARKET_STATUS_* constants; an unrecognized or absent value yields UNKNOWN_MARKET_STATUS."""
+    raw = (getattr(p, "market", "") or "").strip()
+    if not raw:
+        return MARKET_STATUS_UNKNOWN
+    return _MARKET_VALUE_MAP.get(raw.lower(), MARKET_STATUS_UNKNOWN)
+
+
+def market_status_provenance(p):
+    """(status, raw_value, authority) so every reported status can be traced."""
+    return (market_status(p), (getattr(p, "market", "") or "").strip() or "(absent)",
+            MARKET_STATUS_AUTHORITY)
+
+
+def adult_use_cap_applies(p):
+    """True only when the product's OFFICIAL designation establishes adult-use eligibility.
+
+    MEDICAL_ONLY_CONFIRMED -> the statutory medical exception applies, so the adult-use % caps do
+    not. HISTORICAL_STATUS_ONLY ("Legacy") and UNKNOWN_MARKET_STATUS -> eligibility is NOT
+    established, so no adult-use compliance conclusion may be drawn. UNKNOWN MUST NEVER BECOME
+    A VIOLATION BY ASSUMPTION."""
+    return market_status(p) == MARKET_STATUS_DUAL
+
+
+def market_status_sentence(p):
+    """Report-safe phrasing for a single product's market designation."""
+    st = market_status(p)
+    if st == MARKET_STATUS_DUAL:
+        return ("Registered for BOTH the medical and adult-use markets — the adult-use Total-THC "
+                "cap applies to adult-use sale.")
+    if st == MARKET_STATUS_MEDICAL_ONLY:
+        return ("Registered MEDICAL MARIJUANA ONLY in the CT Brand Registry as retrieved for this run "
+                "— the adult-use Total-THC caps do not apply to sale to qualifying "
+                "patients/caregivers (statutory exception), so this is not an adult-use potency "
+                "violation. The designation is a CURRENT-SNAPSHOT value: DCP publishes no designation "
+                "history, so it cannot be pinned to the COA test date.")
+    if st == MARKET_STATUS_HISTORICAL:
+        return ("Registry designation is “Legacy” (historical status only) — market designation "
+                "not independently confirmed; no adult-use compliance conclusion is drawn.")
+    return ("Market designation not independently confirmed — no adult-use compliance conclusion "
+            "is drawn.")
+
+
+def market_status_counts(products):
+    """Per-run tally of market designations, for the coverage/validation disclosure."""
+    out = {MARKET_STATUS_DUAL: 0, MARKET_STATUS_MEDICAL_ONLY: 0,
+           MARKET_STATUS_HISTORICAL: 0, MARKET_STATUS_UNKNOWN: 0}
+    for p in products or []:
+        out[market_status(p)] = out.get(market_status(p), 0) + 1
+    return out
+
+
+# ══ V18: PRODUCT-TYPE EVIDENCE CONFLICT (Briq / infused-preroll routing defect) ═══════════════════
+# DEMONSTRATED DEFECT (V17.6.0): 209 of 212 Curaleaf "Select Elite Briq" records are officially
+# registered DOSAGE-FORM "Vape Cartridge" at ~85-92% THC, yet ~88% values were routed into a
+# flower-oriented table; and 167 of 9,321 "Usable Marijuana" rows carry names that contradict their
+# official dosage form (overwhelmingly DXR FINANCE 3 "Infused PR"/"Infused Shorties"). The cause is
+# that product_category() concatenates dosage_form and product_name into ONE string, so the official
+# form and the name carry EQUAL weight and a contradiction is invisible.
+# Evidence hierarchy (strongest first): official DOSAGE-FORM > registry processing/solvent flags >
+# COA product identity > other official metadata > product-name clues. A name may NEVER override
+# official evidence silently -- a contradiction is a CONFLICT to be held for review.
+_NAME_NONFLOWER_RX = re.compile(
+    r"\bfused\b|infused|briq|diamond|rosin|resin|\bhash\b|kief|\bdab\b|badder|batter|budder|"
+    r"sauce|crumble|shatter|\bwax\b|\bcart(?:ridge)?\b|disposable|vape|\brso\b", re.I)
+_FLOWER_FORM_RX = re.compile(r"usable\s+marijuana|raw\s*(?:material)?\s*\(?flower\)?|^\s*flower|"
+                             r"select\s+grind|shake|smalls|\bbud\b", re.I)
+
+
+def high_thc_flower_review_eligible(p):
+    """True when a >35% NON-INFUSED-FLOWER reading may be published as an ADULT-USE potency review.
+
+    Two independent reasons to withhold:
+      * PRODUCT-TYPE CONFLICT -- the official dosage form says ordinary flower but the product name
+        contradicts it (infused / concentrate / vape). Held for review; never analyzed as flower.
+      * MEDICAL-ONLY REGISTRATION -- flower above the 35% cap is restricted to qualifying patients,
+        and DCP's practice is that such product carries a MEDICAL-ONLY registration (DCP Notices
+        2025-10-09 and 2026-09-29). A >35% reading on medical-only-registered flower is therefore
+        LAWFUL and consistent, not a finding; it is reported in its own section instead.
+    What REMAINS a review lead is flower above the cap whose registration does NOT restrict it to
+    medical patients (dual-market / "Legacy" / absent): the registration and the potency restriction
+    appear to disagree. That is a REGISTRATION-CONSISTENCY lead, never a potency violation and never
+    proof of an unlawful sale -- it may equally be a registration-update lag or a reporting artifact.
+    Withheld rows are NOT dropped: they are accounted in the reconciliation buckets
+    `potency_medical_only_flower` / `potency_typeconflict` and disclosed in the report."""
+    # V18.3: use the CATEGORY-based hold test. `product_type_conflict()` only compares form-vs-name,
+    # so it misses records held on the registry's own SOLVENTS USED = Yes signal.
+    # V18.5: the predicate is SELF-CONTAINED -- it requires ordinary non-infused flower outright,
+    # rather than relying on an outer gate to have excluded infused / vape / concentrate / held
+    # records first. Anything that is not ordinary flower can never be an adult-use FLOWER potency
+    # review item, whatever its market designation.
+    if not is_noninfused_flower(p):
+        return False
+    return market_status(p) != MARKET_STATUS_MEDICAL_ONLY
+
+
+def product_type_conflict(p):
+    """True when the OFFICIAL dosage form says ordinary flower but the product name contradicts it.
+
+    These records must be HELD for product-type review -- never analyzed as ordinary flower, and
+    never silently reclassified as infused either, because the official record says otherwise."""
+    form = (getattr(p, "dosage_form", "") or "")
+    name = (getattr(p, "product_name", "") or "")
+    return bool(_FLOWER_FORM_RX.search(form) and _NAME_NONFLOWER_RX.search(name))
 
 
 def is_extract(p) -> bool:
@@ -2395,6 +2642,27 @@ def _cache_put_v15(cache, p, method="v15"):
                      "_source_sha256": _file_sha256(_pdf)})
 
 
+# V18.2: Cache.rehydrate() constructs a BRAND-NEW ProductV5 from the cached measurement row, so the
+# REGISTRY-ONLY fields (official market designation, processing/solvent flags, chemotype) are lost on
+# every cache HIT -- they are not cache columns. Those fields gate legal conclusions, so they are
+# transplanted from the registry product back onto the rehydrated record. Cheap and idempotent.
+_REGISTRY_ONLY_FIELDS = ("market", "processing_technique", "solvents_used_reg", "chemotype")
+
+
+def _carry_registry_fields(src, dst):
+    """Copy registry-sourced fields from the registry product `src` onto rehydrated `dst`."""
+    if dst is None or src is None:
+        return dst
+    for _f in _REGISTRY_ONLY_FIELDS:
+        try:
+            v = getattr(src, _f, "") or ""
+            if v and not (getattr(dst, _f, "") or ""):
+                setattr(dst, _f, v)
+        except Exception:
+            pass
+    return dst
+
+
 def cached_or_v15(p, session, watch, cache, allow_network=True, force_live=False, live_first=True):
     """--csv-cache wiring (thin adapter). HIT (with usable measurements): rehydrate from the CSV cache
     and reflag at `watch` — no network, no OCR — restoring the report-fidelity extras (testing date,
@@ -2424,10 +2692,10 @@ def cached_or_v15(p, session, watch, cache, allow_network=True, force_live=False
             _cache_put_v15(cache, live, method="v15-live-audit")
             return live
         if row is not None:
-            return cache.rehydrate(row, watch)
+            return _carry_registry_fields(p, cache.rehydrate(row, watch))
         return live
     if row is not None:
-        rp = cache.rehydrate(row, watch)            # extras (testing_date/_coa_status) restored here
+        rp = _carry_registry_fields(p, cache.rehydrate(row, watch))   # extras restored here
         rp._watch = watch
         rp._coa_present = True                       # we hold its measurements -> treat as fetched
         if not getattr(rp, "_coa_status", ""):
@@ -2753,8 +3021,9 @@ def _process_product(p, session, watch):
 # (key, Title, prints-as-CFU/g?) — each gets its own section, never merged.
 ANALYTE_TABLES = [
     ("tymc", "Yeast & Mold"), ("aerobic", "Total Aerobic Bacteria"),
-    ("arsenic", "Arsenic"), ("chromium", "Chromium"), ("cadmium", "Cadmium"),
-    ("lead", "Lead"), ("mercury", "Mercury"),
+    # Heavy metals in spec §4.9.c order (big four, then chromium) — DISPLAY ORDER ONLY (no value change).
+    ("arsenic", "Arsenic"), ("cadmium", "Cadmium"), ("lead", "Lead"),
+    ("mercury", "Mercury"), ("chromium", "Chromium"),
 ]
 MYCO_KEYS = ["aflatoxin", "ochratoxin"] + v4.MYCO_COMP_KEYS
 
@@ -3044,9 +3313,16 @@ def class_note(name):
 
 
 def ombudsman_rows(pub, threshold=None):
-    """Products that PASSED but came CLOSEST to a CT action limit on ANY contaminant.
-    Each product's closeness = its single closest analyte (max % of its CT limit). Ranked
-    closest-first. Patient-safety / advisory only — never a failure or safety verdict."""
+    """Products closest to a CT action limit on ANY contaminant, ranked closest-first.
+
+    V18.8 CORRECTION. The docstring previously claimed these products "PASSED", but this function
+    never tested pass status and its own `tier` includes an explicit "at/over threshold" bucket for
+    >=100% of limit. Affinity Grow "Permanent Urkle Flower Minis" (MMBR.0028531) therefore sat at
+    RANK 1 of a table captioned "These products PASSED testing and are not unsafe" with Yeast &
+    Mold 380,000 CFU/g against a 100,000 CFU/g limit -- 380% of limit, headroom -280,000, severity
+    RED. Each row now carries `over_limit`, and the renderer separates the two groups so an
+    over-limit product can never appear under a passing caption. The investigative capability is
+    retained, not removed: at/over-limit products are still listed, under their own heading."""
     thr = OMBUDSMAN_THRESHOLD if threshold is None else threshold
     out = []
     for p in pub:
@@ -3064,6 +3340,7 @@ def ombudsman_rows(pub, threshold=None):
         cls = _analyte_class(best["key"])
         out.append(dict(
             p=p, d=best, ct_pct=cp, cls=cls,
+            over_limit=bool(cp is not None and cp >= 100.0),
             headroom=((lim - val) if (lim is not None and val is not None) else None),
             tier=("at/over threshold" if cp >= 100 else "very close" if cp >= 90 else "close"),
             note=_PATIENT_NOTE.get(cls, _PATIENT_NOTE["Contaminant"])))
@@ -3197,18 +3474,36 @@ HISTORICAL_STANDARDS = {
         dict(start=(2025, 10, 1), end=None, lab="*", product_type="flower", limit=35, unit="% Total THC",
              verified=True, market="adult_use",
              source="Adult-use cannabis flower Total-THC cap raised 30% → 35% (CT PA 25-166, eff. 2025-10-01).",
+             authority_type="STATUTE",
              note="Applies to ADULT-USE retail sale (eff. 2025-10-01). Medical-only/legacy EXEMPT; vapes EXEMPT. "
-                  "High-potency warning required above 30%. PA 26-8 (eff. 2026-10-01) keeps 35%. Cited: CT PA 25-166."),
+                  "High-potency warning required above 30%. STILL 35% on and after 2026-10-01, but note the "
+                  "legislative path: PA 26-8 § 78 would have DELETED the flower cap entirely, and CT PA 26-100 "
+                  "repealed and substituted that section, RESTORING the 35% cap for cannabis FLOWER "
+                  "(PA 26-100 p.131 subdiv.(16)(A)). PA 26-100 also narrowed subpara (A) to cannabis FLOWER only, "
+                  "so \"other cannabis plant material\" LOST its 35% cap on 2026-10-01. Cited: CT PA 25-166; CT PA 26-100."),
         # --- Adult-use CONCENTRATE / other non-vape products: 60% → 70% (PA 25-166, eff. 2025-10-01) ---
         dict(start=(2023, 1, 10), end=(2025, 10, 1), lab="*", product_type="concentrate", limit=60, unit="% Total THC",
              verified=True, market="adult_use",
              source="Adult-use concentrate / other products excl. vapes Total-THC cap 60% (CT PA 21-1, RERACA).",
              note="Applies to ADULT-USE retail sale; vapes EXEMPT; medical-only/legacy EXEMPT. Cited: CT PA 21-1."),
-        dict(start=(2025, 10, 1), end=None, lab="*", product_type="concentrate", limit=70, unit="% Total THC",
-             verified=True, market="adult_use",
+        dict(start=(2025, 10, 1), end=(2026, 10, 1), lab="*", product_type="concentrate", limit=70, unit="% Total THC",
+             verified=True, market="adult_use", authority_type="STATUTE",
              source="Adult-use concentrate / other products excl. vapes Total-THC cap raised 60% → 70% (CT PA 25-166, eff. 2025-10-01).",
-             note="Applies to ADULT-USE retail sale (eff. 2025-10-01); vapes EXEMPT; medical-only/legacy EXEMPT. "
-                  "PA 26-8 (eff. 2026-10-01, AFTER this window) ELIMINATES the concentrate cap. Cited: CT PA 25-166."),
+             note="Applies to ADULT-USE retail sale 2025-10-01 through 2026-09-30; vapes EXEMPT; medical-only/legacy EXEMPT. "
+                  "SUPERSEDED on 2026-10-01 by CT PA 26-100 (which repealed and substituted PA 26-8 § 78): the "
+                  "concentrate cap was ELIMINATED. Cited: CT PA 25-166."),
+        # --- 2026-10-01 forward: CONCENTRATES HAVE NO CAP (CT PA 26-100, superseding PA 26-8 § 78) ---
+        # VERIFIED against primary text: PA 26-100 p.131 subdiv.(16) — subpara (B)'s 70% cap "shall not apply
+        # to the sale of cannabis concentrates, other cannabis plant material or prefilled cartridges". PA 26-100
+        # p.124 additionally forbids DCP from setting ANY dosage/potency/concentration limit for concentrates or
+        # other cannabis plant material. See _V18_LEGAL_AUDIT/01_LEGAL_RESEARCH_LOG.md (source SHA-256 recorded).
+        dict(start=(2026, 10, 1), end=None, lab="*", product_type="concentrate", limit=None, unit="% Total THC",
+             verified=True, no_cap=True, limit_display="no cap (PA 26-100, eff. 2026-10-01)",
+             authority_type="STATUTE",
+             source="Cannabis concentrates are EXEMPT from any Total-THC percentage cap on and after 2026-10-01 "
+                    "(CT PA 26-100, which repealed and substituted PA 26-8 § 78).",
+             note="No % cap on concentrate Total THC on/after 2026-10-01; plausibility review only. "
+                  "Cited: CT PA 26-100 (Subst. HB 5222) p.131 subdiv.(16) and p.124."),
         # --- Vape cartridges: EXEMPT from the % potency cap ---
         dict(start=(2023, 1, 10), end=None, lab="*", product_type="vape", limit=None, unit="% Total THC",
              verified=True, no_cap=True, limit_display="exempt (vapes — no % cap)",
@@ -3324,7 +3619,12 @@ LEGAL_SOURCES = {
         ("CT PA 25-166 (amends CGS Ch. 420h) — flower 30%→35%, concentrate/other 60%→70% (eff. 2025-10-01); "
          "codified text at chap_420h",
          "https://www.cga.ct.gov/current/pub/chap_420h.htm"),
-        ("CT PA 26-8 (HB 5350) — keeps 35% flower, drops concentrate cap (eff. 2026-10-01)",
+        ("CT PA 26-100 (Subst. HB 5222) — CONTROLLING for ≥ 2026-10-01: repealed and substituted PA 26-8 § 78; "
+         "RESTORED the 35% flower cap, removed the cap on other cannabis plant material, ELIMINATED the "
+         "concentrate cap, and removed DCP's authority to adjust the percentages (eff. 2026-10-01)",
+         "https://www.cga.ct.gov/2026/act/pa/pdf/2026PA-00100-R00HB-05222-PA.pdf"),
+        ("CT PA 26-8 (HB 5350) — SUPERSEDED IN PART: its § 78 would have deleted the 35% flower cap, but "
+         "CT PA 26-100 repealed and substituted that section before it ever operated (eff. 2026-10-01)",
          "https://www.cga.ct.gov/2026/ACT/PA/PDF/2026PA-00008-R00HB-05350-PA.PDF"),
     ],
 }
@@ -3337,7 +3637,7 @@ LEGAL_SOURCES = {
 # differ by product type), so the report defers to each COA's OWN printed limit (live-first). The
 # program also re-consults the live CT sources each run (verify_standard) to record confirmation
 # freshness. CT_REG_AS_OF = the date these citations/values were last confirmed against CT sources.
-CT_REG_AS_OF = "2026-06-15"
+CT_REG_AS_OF = "2026-10-19"
 CT_REG_CITATIONS = {
     "yeast_mold":  ("RCSA §21a-408-58 / DCP Policies & Procedures (microbial); unified 100,000 CFU/g "
                     "+ zero detectable Aspergillus since ~July 2021 (CT Public investigative report, 2023-03-22)",
@@ -3350,10 +3650,12 @@ CT_REG_CITATIONS = {
     "heavy_metals":("RCSA §21a-408-58 / DCP Policies & Procedures — per-metal action limits (As / Cd / Pb / Hg / Cr), "
                     "which differ by product type (inhaled vs other); the report applies each COA's own printed limit",
                     "https://portal.ct.gov/cannabis/knowledge-base/articles/policies-and-procedures"),
-    "thc_potency": ("CT adult-use Total-THC caps (medical & vapes EXEMPT): flower 30%→35% and concentrate/other "
+    "thc_potency": ("CT adult-use Total-THC caps (medical-only & vapes EXEMPT): flower 30%→35% and concentrate/other "
                     "60%→70% eff. 2025-10-01 (CT PA 21-1 RERACA; CT PA 25-166); edibles 5 mg/serving · 100 mg/package. "
-                    "PA 26-8 (eff. 2026-10-01) keeps 35% flower, drops the concentrate cap (after this window)",
-                    "https://www.cga.ct.gov/current/pub/chap_420h.htm"),
+                    "ON AND AFTER 2026-10-01: CT PA 26-100 — which repealed and substituted PA 26-8 § 78 — RESTORES "
+                    "the 35% cap for cannabis FLOWER, REMOVES the cap from other cannabis plant material, and "
+                    "ELIMINATES the cap for cannabis CONCENTRATES; prefilled vape cartridges remain exempt",
+                    "https://www.cga.ct.gov/2026/act/pa/pdf/2026PA-00100-R00HB-05222-PA.pdf"),
 }
 
 
@@ -3387,6 +3689,293 @@ def reg_corroboration(all_results):
             metal_detail[mk] = [(lim, n) for lim, n in c.most_common(3)]
     out["heavy_metals_detail"] = metal_detail
     return out
+
+
+# ============================================================================
+# CROSS-STATE COMPARISON REFERENCE DATA (V17.6) — the report's spine.
+# ----------------------------------------------------------------------------
+# This is REFERENCE data about OTHER states' published limits, used only to
+# CONTEXTUALIZE Connecticut's own (already-computed) numbers. It NEVER changes
+# how any CT value is parsed, computed, bucketed, or flagged. Every figure
+# carries a confidence flag and a citation; unverified / conflicting figures are
+# marked, never guessed; states with NO numeric limit (detection-model or
+# report-only) are recorded as such and EXCLUDED from any numeric average — the
+# ranking math fails loud rather than average a number against "no limit".
+#
+# Confidence flags (printed per cell):
+#   [P] primary state code / protocol      [S] secondary summary / news
+#   [C] sources conflict (value shown is the most-cited; conflict disclosed)
+# A value of None means the state has no single numeric limit for that category
+# (it uses a detection/pathogen model, reports without pass/fail, or a monograph
+# basis); such states are listed but never folded into a numeric statistic.
+# Data per the V17.6 cross-state reference set (a curated sample of legal-cannabis
+# states, NOT all of them — the ranking is stated relative to this reference set).
+# ============================================================================
+CS_P, CS_S, CS_C = "[P]", "[S]", "[C]"
+CROSS_STATE_CONF_LEGEND = ("Confidence: [P] primary state code/protocol · [S] secondary summary/news · "
+                           "[C] sources conflict (most-cited value shown, conflict disclosed).")
+
+
+def _csz(v=None, conf=CS_S, note="", model=""):
+    """One cross-state cell: v=numeric limit (or None if no numeric limit), conf flag, note, optional
+    model tag ('detection'/'report_only'/'monograph'/'not_tested') for non-numeric entries."""
+    return {"v": v, "conf": conf, "note": note, "model": model}
+
+
+# Yeast & Mold — flower action limit (CFU/g). Lower = stricter.
+CROSS_STATE_YM = {
+    "unit": "CFU/g", "ct_key": "CT",
+    "headline": "Connecticut permits far more yeast & mold than most states (10x its New England neighbors).",
+    "citation": ("CT Conn. Agencies Regs. §21a-408-60 / DCP P&P; MA CCC Protocol Exhibit 6; "
+                 "RI 216-RICR-60-05-6 Table 4; NY OCM Lab Testing Limits; UT Admin. Code R68-29-8."),
+    "states": {
+        "CT": _csz(100_000, CS_P, "Connecticut's limit."),
+        "MA": _csz(10_000, CS_P, "Massachusetts — 10x stricter than CT."),
+        "RI": _csz(10_000, CS_P, "Rhode Island — 10x stricter than CT."),
+        "MD": _csz(100_000, CS_P, "~100,000 (primary/secondary)."),
+        "FL": _csz(100_000, CS_S, "~100,000."),
+        "MI": _csz(100_000, CS_S, "10,000 medical / 100,000 recreational; recreational value used."),
+        "OH": _csz(100_000, CS_S, "10,000 historically; moved toward ~100,000 in a 2026 rule change."),
+        "OR": _csz(100_000, CS_C, "100,000 per most sources; some report 15,000 — sources conflict."),
+        "NJ": _csz(100_000, CS_S, "100,000 fail threshold."),
+        "CO": _csz(10_000, CS_S, "10,000."),
+        "WA": _csz(10_000, CS_S, "10,000."),
+        "UT": _csz(1_000, CS_P, "1,000 (among the strictest)."),
+        "IL": _csz(1_000, CS_S, "1,000."),
+        "NM": _csz(1_000, CS_S, "1,000."),
+        "IA": _csz(10, CS_S, "10 — strictest located."),
+        "CA": _csz(None, CS_C, "Pathogen/detection model — no broad total-yeast-&-mold numeric cap.", "detection"),
+        "NY": _csz(None, CS_P, "Report-only since Nov 2022 — value reported, no pass/fail.", "report_only"),
+        "NV": _csz(None, CS_P, "AHP monograph basis — no single numeric cap.", "monograph"),
+    },
+}
+
+# Total Aerobic Bacteria — action limit (CFU/g).
+CROSS_STATE_AEROBIC = {
+    "unit": "CFU/g", "ct_key": "CT",
+    "headline": "Connecticut's total aerobic bacteria limit matches the common 100,000 CFU/g standard.",
+    "citation": "CT RCSA §21a-408-58 / DCP P&P; MA CCC Protocol Exhibit 6; RI 216-RICR-60-05-6 Table 4.",
+    "states": {
+        "CT": _csz(100_000, CS_P, "Connecticut's limit."),
+        "MA": _csz(100_000, CS_P, "100,000."),
+        "RI": _csz(100_000, CS_P, "100,000."),
+        "UT": _csz(100_000, CS_P, "100,000."),
+        "OR": _csz(100_000, CS_S, "100,000."),
+        "CA": _csz(100_000, CS_S, "~100,000."),
+        "NY": _csz(None, CS_P, "Removed pass/fail Nov 2022 — report-only.", "report_only"),
+    },
+}
+
+# Pathogens — qualitative "not detected in 1 g" (no numeric average). Aspergillus scope is the key signal:
+# CT is STRICTER than its neighbors (MA and RI do not test Aspergillus at all).
+CROSS_STATE_PATHOGENS = {
+    "unit": "detection", "ct_key": "CT",
+    "headline": ("Connecticut is STRICTER on Aspergillus than its neighbors: CT requires it be not detected; "
+                 "Massachusetts and Rhode Island do not test for it at all."),
+    "citation": "CT RCSA §21a-408-58; MA CCC Protocol Exhibit 6; RI 216-RICR-60-05-6.",
+    "salmonella_stec": "Salmonella + STEC E. coli must be not-detected in 1 g — nearly universal, including CT, MA, RI.",
+    "aspergillus_tested": ["CT", "CA", "NY", "NJ", "MI", "CO", "AZ", "OR"],
+    "aspergillus_not_tested": ["MA", "RI"],
+}
+
+# Mycotoxins — aflatoxin B1/B2/G1/G2 and ochratoxin A, each <20 µg/kg where numeric.
+CROSS_STATE_MYCOTOXIN = {
+    "unit": "µg/kg (each)", "ct_key": "CT",
+    "headline": "Connecticut caps each aflatoxin and ochratoxin A at <20 µg/kg, in line with Massachusetts.",
+    "citation": "CT RCSA §21a-408-58; MA CCC Protocol Exhibit 6; USP/AHP basis for many states.",
+    "states": {
+        "CT": _csz(20, CS_P, "Each of aflatoxin B1/B2/G1/G2 and ochratoxin A <20 µg/kg."),
+        "MA": _csz(20, CS_P, "Each aflatoxin and ochratoxin A <20 µg/kg."),
+        "RI": _csz(None, CS_C, "Numeric mycotoxin limit not located in primary text — UNVERIFIED, not guessed.", "unverified"),
+    },
+}
+
+# THC flower potency cap (% Total THC). Most states have NO flower % cap (they cap edibles per-serving).
+CROSS_STATE_THC = {
+    "unit": "% Total THC (flower)", "ct_key": "CT",
+    "headline": ("Connecticut caps flower at 35% Total THC (raised from 30% on 2025-10-01); most states have "
+                 "no flower % cap at all."),
+    "citation": "CT PA 25-166 / CGS Chap. 420h; VT statute; MA/RI/CA/NY — no flower % cap.",
+    "states": {
+        "CT": _csz(35, CS_P, "35% since 2025-10-01 (was 30%); PA 25-166."),
+        "VT": _csz(30, CS_S, "30% flower cap."),
+        "MA": _csz(None, CS_P, "No flower % cap (caps edibles per serving).", "no_cap"),
+        "RI": _csz(None, CS_S, "No flower % cap.", "no_cap"),
+        "CA": _csz(None, CS_S, "No flower % cap.", "no_cap"),
+        "NY": _csz(None, CS_S, "No flower % cap.", "no_cap"),
+    },
+}
+
+# Heavy metals — per element. Numeric inhaled/all-uses limits where confidently same-unit (µg/kg). CT is
+# per-COA (the report applies each COA's own printed limit); CT chromium ~600 µg/kg derives from COA data,
+# NOT the regulation's BW/day table — disclosed as a caveat. MA/RI do NOT test chromium.
+CROSS_STATE_METALS = {
+    "unit": "µg/kg (inhaled / all-uses)", "ct_key": "CT",
+    "headline": ("Connecticut tests five metals (As, Cd, Pb, Hg + Chromium); most states — including "
+                 "Massachusetts and Rhode Island — test only the big four and do NOT test chromium."),
+    "citation": ("CT RCSA §21a-408-58 (per-COA; AHP µg/kg-BW/day framework); MA CCC Protocol Exhibit 4; "
+                 "RI 216-RICR-60-05-6 Table 2; NY OCM Lab Limits; CA/CO state codes."),
+    "ct_per_coa_note": ("Connecticut judges each metal against the action limit PRINTED ON ITS OWN COA, so "
+                        "CT has no single baked-in number here; CT chromium ~600 µg/kg is observed on CT COAs, "
+                        "not the regulation's BW/day table."),
+    "elements": {
+        # element: {state: numeric µg/kg or None(not_tested/per_coa)}
+        "arsenic": {"MA": _csz(200, CS_P, "all-uses; ingestion-only 1500"), "RI": _csz(200, CS_P, "all uses"),
+                    "CT": _csz(None, CS_P, "per-COA printed limit", "per_coa")},
+        "cadmium": {"MA": _csz(200, CS_P, "all-uses; ingestion-only 500"), "RI": _csz(200, CS_P, "all uses"),
+                    "CT": _csz(None, CS_P, "per-COA printed limit", "per_coa")},
+        "lead":    {"MA": _csz(500, CS_P, "all-uses; ingestion-only 1000"), "RI": _csz(500, CS_P, "all uses"),
+                    "CA": _csz(500, CS_S, "0.5 µg/g"), "NY": _csz(500, CS_S, "0.5 µg/g"),
+                    "CO": _csz(10_000, CS_S, "<10 µg/g"),
+                    "CT": _csz(None, CS_P, "per-COA printed limit", "per_coa")},
+        "mercury": {"MA": _csz(100, CS_P, "all-uses; ingestion-only 1500"), "RI": _csz(100, CS_P, "all uses"),
+                    "CT": _csz(None, CS_P, "per-COA printed limit", "per_coa")},
+        "chromium": {"CT": _csz(600, CS_S, "~600 µg/kg observed on CT COAs (not the reg's BW/day table)"),
+                     "NY": _csz(100_000, CS_S, "100 µg/g"),
+                     "MA": _csz(None, CS_P, "Massachusetts does NOT test chromium", "not_tested"),
+                     "RI": _csz(None, CS_P, "Rhode Island does NOT test chromium", "not_tested")},
+    },
+}
+
+# Fail-loud honesty caveats — printed in the cross-state section so the comparison is defensible.
+CROSS_STATE_CAVEATS = [
+    "CT numeric limits sit in the medical/palliative lab regulation; confirm whether an adult-use RCSA "
+    "section supersedes them.",
+    "MA limits live in a protocol incorporated by reference (administratively revisable; an April 2026 "
+    "revision did not change the numeric limits).",
+    "California and Oregon total-yeast-&-mold figures conflict across sources — shown as [C], not "
+    "silently resolved to one number.",
+    "Rhode Island's numeric mycotoxin limit was not located in primary text — flagged UNVERIFIED, not guessed.",
+    "CT chromium ~600 µg/kg derives from COA data, not the regulation's table (which uses the µg/kg-per-"
+    "kg-bodyweight-per-day framework).",
+]
+
+# Map a report category name -> its cross-state dataset (numeric-rankable ones only).
+CROSS_STATE_NUMERIC = {
+    "yeast_mold": CROSS_STATE_YM,
+    "aerobic": CROSS_STATE_AEROBIC,
+    "mycotoxins": CROSS_STATE_MYCOTOXIN,
+    "thc_potency": CROSS_STATE_THC,
+}
+
+
+def crossstate_numeric_stats(category):
+    """Ranking math for a numeric cross-state category. Returns count/min/max/median/mean of the states
+    that HAVE a numeric limit, Connecticut's value, how many states are stricter, how many CT is at-least-
+    as-permissive-as, the permissiveness percentile, and the count + names of non-numeric states EXCLUDED.
+    FAILS LOUD (raises) rather than averaging a numeric against a 'no limit' — never fabricates a number."""
+    block = CROSS_STATE_NUMERIC.get(category)
+    if not block:
+        raise KeyError(f"no numeric cross-state dataset for category {category!r}")
+    ct_key = block["ct_key"]
+    numeric, nonnumeric = {}, {}
+    for st, cell in block["states"].items():
+        v = cell.get("v")
+        if isinstance(v, bool):                          # guard: bool is an int subclass
+            raise ValueError(f"{category}/{st}: limit must be a number, not bool")
+        if isinstance(v, (int, float)):
+            numeric[st] = float(v)
+        else:
+            nonnumeric[st] = cell.get("model") or "no_numeric_limit"
+    if ct_key not in numeric:
+        raise ValueError(f"{category}: Connecticut has no numeric limit — cannot rank (fail loud, never guess)")
+    vals = sorted(numeric.values())
+    n = len(vals)
+    if any(v is None for v in vals):                     # belt-and-suspenders: never average a None
+        raise ValueError(f"{category}: a None limit reached the numeric stats — fail loud")
+    mid = n // 2
+    median = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+    mean = sum(vals) / n
+    ct = numeric[ct_key]
+    stricter = sum(1 for v in numeric.values() if v < ct)            # states with a lower (stricter) limit
+    looser = sum(1 for v in numeric.values() if v > ct)
+    tied = sum(1 for v in numeric.values() if v == ct) - 1          # other states sharing CT's limit
+    pct_permissive = round(100.0 * sum(1 for v in numeric.values() if v <= ct) / n, 1)
+    return {
+        "category": category, "unit": block["unit"], "n_numeric": n,
+        "min": vals[0], "max": vals[-1], "median": median, "mean": round(mean, 1),
+        "ct_value": ct, "ct_more_permissive_than": stricter, "ct_stricter_than": looser,
+        "ct_tied_with": max(0, tied), "ct_permissiveness_percentile": pct_permissive,
+        "n_no_numeric_limit": len(nonnumeric), "no_numeric_states": dict(sorted(nonnumeric.items())),
+    }
+
+
+def crossstate_passfail(category, reading):
+    """For a numeric READING already produced by the engine, which reference states would PASS vs FAIL it,
+    and why. Returns dict(passes=[states], fails=[states], excluded={state:reason}, why=str). Lower limit =
+    stricter. Reference data only — never alters the reading. Raises on a non-numeric category."""
+    block = CROSS_STATE_NUMERIC.get(category)
+    if not block:
+        raise KeyError(f"no numeric cross-state dataset for category {category!r}")
+    if not isinstance(reading, (int, float)) or isinstance(reading, bool):
+        raise ValueError("reading must be a number")
+    passes, fails, excluded = [], [], {}
+    for st, cell in block["states"].items():
+        v = cell.get("v")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            (passes if reading <= v else fails).append(st)
+        else:
+            excluded[st] = cell.get("model") or "no_numeric_limit"
+    return {"category": category, "reading": reading, "unit": block["unit"],
+            "passes": sorted(passes), "fails": sorted(fails), "excluded": dict(sorted(excluded.items())),
+            "why": (f"States whose limit is at least {reading:g} {block['unit']} would PASS this reading; "
+                    f"states with a stricter (lower) limit would FAIL it.")}
+
+
+# ============================================================================
+# PLAIN-LANGUAGE CONTENT LIBRARY (V17.6 §9) — consumer information, not medical advice.
+# One short, plain definition per term/analyte (used the first time a term appears and in category intros).
+# ============================================================================
+PLAIN_LANGUAGE = {
+    "yeast_mold": ("Fungi (molds and yeasts) growing on the plant material. CFU/g counts how many live "
+                   "fungal cells grew from a one-gram sample. Mainly a risk to people who are "
+                   "immunocompromised, elderly, or pregnant; inhaled mold can irritate or infect the lungs."),
+    "aerobic": ("A broad count of living bacteria on the product — an overall cleanliness and handling "
+                "indicator rather than one specific germ."),
+    "salmonella": "Bacteria that cause food poisoning; Connecticut requires zero detected.",
+    "stec": ("Shiga-toxin-producing E. coli — a dangerous form of E. coli that can cause severe illness and "
+             "kidney damage; zero tolerance."),
+    "aspergillus": ("A group of molds (fumigatus, flavus, niger, terreus) that can cause serious lung "
+                    "infection, especially in immunocompromised people; must be not detected. Connecticut "
+                    "requires this; Massachusetts and Rhode Island do not test for it, so CT is stricter."),
+    "arsenic": "A toxic element taken up from soil; long-term exposure is linked to cancer and skin/heart effects.",
+    "cadmium": "A toxic metal that builds up in the kidneys and harms bones; a carcinogen.",
+    "lead": "A neurotoxin with no known safe level; especially harmful to children and developing brains.",
+    "mercury": "A neurotoxin that harms the nervous system.",
+    "chromium": ("Total chromium is measured; the hexavalent form is a carcinogen and a kidney/liver concern. "
+                 "Connecticut is one of only a few states that test for it."),
+    "mycotoxins": ("Poisons made by molds (aflatoxins, ochratoxin A). Aflatoxin is a potent liver carcinogen, "
+                   "and these toxins are heat-stable — killing the mold does NOT remove the toxin."),
+    "thc_potency": ("Not a contaminant. A very high labeled THC number can be a labeling or units error and is "
+                    "agronomically uncommon in flower, so it is flagged for label-accuracy review — not wrongdoing."),
+    "over_limit": ("\"Over the limit\" means the measured number crossed the legal action limit that applied "
+                   "in the test year — a reason to verify against the COA, not an automatic verdict."),
+}
+
+# Glossary — the §3.1 minimum set, defined once, plainly.
+PLAIN_GLOSSARY = [
+    ("CFU/g", "colony-forming units per gram — how many live microbial cells grew from a one-gram sample."),
+    ("µg/kg", "micrograms per kilogram — a very small concentration (one part per billion by weight)."),
+    ("ppb / ppm", "parts per billion / parts per million — concentration units; 1 ppm = 1,000 ppb."),
+    ("action limit", "the threshold a result must stay under to pass; over it is a flag to verify."),
+    ("not detected (ND)", "the lab found none above its detection ability — treated as a pass."),
+    ("remediation", "a process (heat, irradiation, ozone, etc.) meant to reduce contamination."),
+    ("p-value", "the chance a pattern this strong could happen by luck alone; smaller = less likely chance."),
+    ("O/E ratio", "observed-over-expected — how many results landed somewhere versus how many you'd expect by chance."),
+    ("near-band / near-limit", "a result sitting just under a pass/fail line."),
+    ("Aspergillus", "molds that can cause lung infection; Connecticut requires them not-detected."),
+    ("STEC", "Shiga-toxin E. coli — a dangerous E. coli; zero tolerance."),
+    ("mycotoxin", "a heat-stable poison made by mold; killing the mold does not remove it."),
+    ("isomer / Total THC", "Total THC = 0.877 × THCA + delta-9 THC — the usable THC after heating."),
+]
+
+# The literal label the spec mandates under every statistical / technical block.
+SO_WHAT_LABEL = "So what does this mean?"
+
+
+def plain_def(key):
+    """Plain one-liner for an analyte/term key, or '' if none."""
+    return PLAIN_LANGUAGE.get((key or "").strip().lower(), "")
 
 
 # ── CT regulatory SOURCE-DOCUMENT ledger (full offline provenance) ────────────────────────────────
@@ -4010,6 +4599,63 @@ def _parsed_in(p, pkey):
     return pkey in an
 
 
+def metal_extraction_gap_inventory(all_results):
+    """§4 — CASE-LEVEL inventory of COAs that REPORT a heavy-metal panel but yielded NO parsed
+    value for it, with a diagnostic reason per case. Panel-level denominators, never record-level.
+
+    CRITICAL: a missing extraction is NEVER a zero, a non-detect or a pass. Every row here is an
+    UNKNOWN that is excluded from findings, and the report says so. The purpose is to size and
+    explain the gap, not to fill it in.
+
+    Returns (rows, summary) where summary carries before/after panel-level denominators per metal."""
+    rows = []
+    summary = {}
+    for key in HEAVY_METALS:
+        reported = parsed = 0
+        for p in all_results:
+            pres = bool((getattr(p, "_cat_present", None) or {}).get(key))
+            got = _parsed_in(p, key)
+            if pres or got:
+                reported += 1
+            if got:
+                parsed += 1
+            if not (pres and not got):
+                continue
+            an = (getattr(p, "analytes", {}) or {})
+            e = an.get(key)
+            tlen = int(getattr(p, "_text_len", 0) or 0)
+            meth = (getattr(p, "_cache_method", "") or getattr(p, "_method", "") or "").lower()
+            ocr = ("ocr" in meth) or bool(getattr(p, "ocr_used", False))
+            # Diagnose WHY, from evidence only.
+            if e is None:
+                reason = ("panel named in the COA text but no analyte entry was produced — "
+                          "layout not matched by the parser")
+            elif e.get("value") is None and (e.get("status") or ""):
+                reason = (f"panel reported only as a verdict ('{e.get('status')}') with no numeric "
+                          "value on the document")
+            elif e.get("value") is None:
+                reason = "analyte entry created but no numeric value could be read"
+            else:
+                reason = "value present but not accepted as quantified (plausibility/verification gate)"
+            if ocr and tlen and tlen < 1200:
+                reason += "; source is image-only/OCR with little recovered text"
+            elif ocr:
+                reason += "; source required OCR"
+            rows.append([key.title(), tcase(getattr(p, "product_name", "") or ""),
+                         getattr(p, "producer", "") or "",
+                         getattr(p, "test_lab", "") or "",
+                         test_date(p) or "", getattr(p, "registration_number", "") or "",
+                         ("yes" if ocr else "no"), tlen,
+                         (e.get("raw") if e else ""), (e.get("status") if e else ""),
+                         reason,
+                         "NOT a zero, NOT a non-detect, NOT a pass — excluded from findings as UNKNOWN",
+                         getattr(p, "report_url", "") or ""])
+        summary[key] = {"reported_panels": reported, "parsed_panels": parsed,
+                        "gap_panels": reported - parsed,
+                        "pct_parsed": (100.0 * parsed / reported) if reported else None}
+    return rows, summary
+
+
 def _present_count(all_results, pkey):
     """How many COAs REPORT ON this category = text mentions it (parser-independent presence signal)
     OR a value was parsed for it (a parsed value proves the COA reported it). The parsed-implies-
@@ -4045,8 +4691,12 @@ def zero_result_checks(all_results, flagged, watch):
     raw = []   # (category, presence_key, n_flagged, parsed, extra)
 
     def _high_thc_flower(p):
+        # V18.1: counts only rows ELIGIBLE to be published as an adult-use potency review, so this
+        # coverage figure can never exceed what Section A actually shows (market-exempt and
+        # product-type-conflict rows are counted in their own disclosed buckets instead).
         rv = thc_review_value(p)
-        return is_noninfused_flower(p) and rv is not None and rv[1] > THC_REVIEW_PCT
+        return (is_noninfused_flower(p) and rv is not None and rv[1] > THC_REVIEW_PCT
+                and high_thc_flower_review_eligible(p))
 
     for key, title in ANALYTE_TABLES:
         raw.append((title, key, len(category_rows(flagged, key)), parsed_count(all_results, key), ""))
@@ -4733,20 +5383,63 @@ def _cg_band_index(pct):
     return 0
 
 
-def _cg_round_cluster(recs):
-    """0..1 'tight clustering at round thousands' signal: fraction of NEAR-band
-    values that sit within ±1.5% of a round 1,000-CFU mark (e.g. 97,000 / 98,000
-    / 99,000). High when near-limit values pile onto suspiciously round numbers."""
+# V18.4 — LABORATORY REPORTING PRECISION. The round-1,000 test below is only meaningful if the
+# laboratory is CAPABLE of reporting off-grid values at that magnitude. Measured on the live dataset
+# (genuine measurements only, non-detects excluded):
+#     Northeast Laboratories : values >=10,000 CFU/g are EXACT multiples of 1,000  99.7% of the time
+#     Analytics Labs         : only 33.5% of the time (it retains ~3 significant figures)
+# In the 95-100%-of-limit near band, Northeast scores 23/23 = 100% on the round-1,000 test purely
+# because 1,000 CFU/g IS its reporting resolution at that magnitude. The test therefore returned a
+# CONSTANT ~1.0 for every Northeast group with >=3 near-band values, adding a fixed +10 to the
+# Convenience Score and presenting ORDINARY METHOD RESOLUTION as "round-number clustering".
+# Fix: measure each laboratory's own high-value reporting grid from the data and SUPPRESS the signal
+# where that grid makes it uninformative. This is a measurement-capability correction, not a finding,
+# and it never implies anything about the laboratory's conduct.
+CG_GRID_HI_FLOOR = 10000.0   # magnitude above which a lab's 1,000-grid behaviour is assessed
+CG_GRID_UNINFORMATIVE = 0.90  # >=90% of a lab's high values on an exact 1,000 grid -> test tells us nothing
+CG_GRID_MIN_N = 20            # need this many high values before judging a lab's grid
+
+
+def _cg_lab_grids(recs):
+    """{lab: {"n_hi", "share_exact_1000", "uninformative"}} from the statewide population."""
+    out = {}
+    by = {}
+    for r in recs:
+        if r["value"] >= CG_GRID_HI_FLOOR:
+            by.setdefault(r["lab"], []).append(r["value"])
+    for lab, vals in by.items():
+        n = len(vals)
+        share = (sum(1 for v in vals if v % 1000 == 0) / n) if n else 0.0
+        out[lab] = {"n_hi": n, "share_exact_1000": share,
+                    "uninformative": bool(n >= CG_GRID_MIN_N and share >= CG_GRID_UNINFORMATIVE)}
+    return out
+
+
+def _cg_round_cluster(recs, lab_grids=None):
+    """0..1 'tight clustering at round thousands' signal: fraction of NEAR-band values within
+    ±1.5% of a round 1,000-CFU mark. Returns (value, suppressed_reason_or_None).
+
+    SUPPRESSED to 0.0 when the reporting laboratory's own resolution at this magnitude is the
+    1,000-CFU grid, because then every value is on-grid by construction."""
     near = [r for r in recs if CG_NEAR_LO <= r["pct"] < CG_NEAR_HI]
     if len(near) < 3:
-        return 0.0
+        return 0.0, None
+    labs = {r["lab"] for r in near}
+    if lab_grids:
+        gated = [l for l in labs if (lab_grids.get(l) or {}).get("uninformative")]
+        if gated and len(gated) == len(labs):
+            g = lab_grids[gated[0]]
+            return 0.0, (f"suppressed — {gated[0]} reports {100.0*g['share_exact_1000']:.1f}% of its "
+                         f"≥{CG_GRID_HI_FLOOR:,.0f} CFU/g results as exact multiples of 1,000 "
+                         f"(n={g['n_hi']:,}), so the round-1,000 test measures method resolution, "
+                         f"not clustering")
     hits = 0
     for r in near:
         v = r["value"]
         nearest_k = round(v / 1000.0) * 1000.0
         if nearest_k > 0 and abs(v - nearest_k) <= 0.015 * nearest_k:
             hits += 1
-    return hits / len(near)
+    return hits / len(near), None
 
 
 def _cg_score_band(score, pval=None):
@@ -4800,6 +5493,152 @@ def _cg_convenience_score(near, n, over, ratio, pval, z, round_cluster, low_n):
     return round(s)
 
 
+# ══ V18.4: LABORATORY REPORTING PRECISION ════════════════════════════════════════════════════════
+# Compares each laboratory's microbial reporting behaviour directly, so ordinary method resolution is
+# never read as a suspicious pattern. Laboratories are NEVER pooled for a precision statistic.
+# Non-detects are analysed as their own dimension (the detection-limit vocabulary is itself
+# informative) and are NEVER mixed into the measurement statistics.
+#
+# METHOD OBSERVATIONS, measured 2026-10-19 by sampling cached COA text (sample sizes stated). These
+# are observations of what the COAs PRINT, not a statement of each lab's full validated method set.
+LAB_METHOD_NOTES = {
+    "Northeast Laboratories": {
+        "sampled_coas": 60,
+        "methods_printed": "AOAC; USP <2021>; USP <2022>; FDA BAM",
+        "units": "CFU/g",
+        "reporting_note": ("Compendial plate-count style methods. Reports a single uniform "
+                           "'<100 CFU/g' non-detect bound (99.5% of its non-detects) and resolves "
+                           "measurements to 50 CFU/g at low concentrations, coarsening to 1,000 "
+                           "CFU/g at and above ~10,000 CFU/g."),
+    },
+    "Analytics Labs": {
+        "sampled_coas": 50,
+        "methods_printed": ("Accredited methodologies with a quality management system; COAs print "
+                            "explicit LOD and LOQ columns per analyte (LOD = Limit of Detection, "
+                            "LOQ = Limit of Quantitation, ND = Not Detected)"),
+        "units": "CFU/g",
+        "reporting_note": ("The only laboratory in the dataset that prints per-analyte LOD AND LOQ. "
+                           "Reports a uniform '<100 CFU/g' bound (94.7-97.3% of its non-detects) and "
+                           "reports measurements on a 100 CFU/g grid at low concentrations, while "
+                           "retaining ~3 significant figures at high concentrations."),
+    },
+    "AltaSci Laboratories": {
+        "sampled_coas": 60,
+        "methods_printed": "AOAC / FDA BAM references visible; most COAs are image-only",
+        "units": "CFU/g",
+        "reporting_note": ("Its COAs are predominantly scanned images, so extraction is OCR-degraded "
+                           "and the figures below carry LOW confidence for this laboratory. It is the "
+                           "only lab using VARIABLE, non-round detection limits (<104, <105, <106, "
+                           "<20, <200, <2,000), consistent with dilution-dependent calculated limits."),
+    },
+}
+
+LAB_PREC_BANDS = [(0.0, 1000.0, "<1,000"), (1000.0, 10000.0, "1,000-10,000"),
+                  (10000.0, 50000.0, "10,000-50,000"), (50000.0, 95000.0, "50,000-95,000"),
+                  (95000.0, float("inf"), "≥95,000")]
+
+
+def _lp_sigfigs(x):
+    if not x or x <= 0:
+        return 0
+    t = f"{x:.10g}".replace("-", "").replace(".", "").lstrip("0").rstrip("0")
+    return max(1, len(t))
+
+
+def _lp_lod_value(raw):
+    m = re.search(r"([\d,]+(?:\.\d+)?)", str(raw or ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def analyze_lab_precision(all_results, lmap):
+    """Per-laboratory microbial reporting-precision profile. Pure read; no laboratory pooling.
+
+    Returns {analyte_key: {"display":..., "limit":..., "labs": {lab: {...}}}}."""
+    out = {}
+    for key, disp, limit, _prog, unit in CG_ANALYTES:
+        labs = {}
+        for p in (all_results or []):
+            e = (getattr(p, "analytes", {}) or {}).get(key)
+            if not e:
+                continue
+            lab = lab_name(p, lmap) or "Unknown lab"
+            raw = (e.get("raw") or "").strip()
+            below = bool(e.get("_below_detect")) or raw[:1] in ("<", "≤")
+            v = e.get("value")
+            d = labs.setdefault(lab, {"n": 0, "nd": 0, "vals": [], "lods": [], "lod_raw": {},
+                                      "examples": []})
+            d["n"] += 1
+            if below:
+                d["nd"] += 1
+                d["lod_raw"][raw] = d["lod_raw"].get(raw, 0) + 1
+                lv = _lp_lod_value(raw)
+                if lv is not None:
+                    d["lods"].append(lv)
+            elif v is not None and isinstance(v, (int, float)) and math.isfinite(v) and v > 0:
+                d["vals"].append(float(v))
+                if len(d["examples"]) < 3 and getattr(p, "report_url", ""):
+                    d["examples"].append({"product": tcase(getattr(p, "product_name", "") or ""),
+                                          "value": float(v), "raw": raw,
+                                          "url": getattr(p, "report_url", "") or "",
+                                          "reg": getattr(p, "registration_number", "") or ""})
+        prof = {}
+        for lab, d in labs.items():
+            if d["n"] < 20:
+                continue
+            vals = d["vals"]
+            nv = len(vals)
+            def pct(f):
+                return (100.0 * sum(1 for x in vals if f(x)) / nv) if nv else None
+            bands = []
+            for lo, hi, blab in LAB_PREC_BANDS:
+                bv = [x for x in vals if lo <= x < hi]
+                if len(bv) < 5:
+                    continue
+                sf = sorted(_lp_sigfigs(x) for x in bv)
+                bands.append({"band": blab, "n": len(bv),
+                              "pct_x1000": 100.0 * sum(1 for x in bv if x % 1000 == 0) / len(bv),
+                              "pct_x100": 100.0 * sum(1 for x in bv if x % 100 == 0) / len(bv),
+                              "pct_x50": 100.0 * sum(1 for x in bv if x % 100 == 50) / len(bv),
+                              "median_sigfigs": sf[len(sf) // 2]})
+            counts = {}
+            for x in vals:
+                counts[x] = counts.get(x, 0) + 1
+            top_vals = sorted(counts.items(), key=lambda kv: -kv[1])[:8]
+            hi_vals = [x for x in vals if x >= CG_GRID_HI_FLOOR]
+            lod_sorted = sorted(d["lods"])
+            lod_top = sorted(d["lod_raw"].items(), key=lambda kv: -kv[1])[:6]
+            prof[lab] = {
+                "n_records": d["n"], "n_nondetect": d["nd"],
+                "pct_nondetect": 100.0 * d["nd"] / d["n"],
+                "n_measurements": nv,
+                "pct_x100": pct(lambda x: x % 100 == 0), "pct_x50": pct(lambda x: x % 100 == 50),
+                "pct_x1000": pct(lambda x: x % 1000 == 0), "pct_x10": pct(lambda x: x % 10 == 0),
+                "pct_not_x10": pct(lambda x: x % 10 != 0),
+                "distinct_values": len(counts), "top_values": top_vals, "bands": bands,
+                "n_high": len(hi_vals),
+                "pct_high_exact_1000": ((100.0 * sum(1 for x in hi_vals if x % 1000 == 0) / len(hi_vals))
+                                        if hi_vals else None),
+                "lod_distinct": len(set(d["lods"])), "lod_distinct_strings": len(d["lod_raw"]),
+                "lod_top": lod_top,
+                "lod_min": (lod_sorted[0] if lod_sorted else None),
+                "lod_median": (lod_sorted[len(lod_sorted) // 2] if lod_sorted else None),
+                "lod_max": (lod_sorted[-1] if lod_sorted else None),
+                "lod_dominance": ((100.0 * lod_top[0][1] / d["nd"]) if (lod_top and d["nd"]) else None),
+                "near_band_n": sum(1 for x in vals if 95000.0 <= x < 100000.0),
+                "over_limit_n": sum(1 for x in vals if x >= limit),
+                "examples": d["examples"],
+                "method": LAB_METHOD_NOTES.get(lab, {}),
+            }
+        if prof:
+            out[key] = {"display": disp, "limit": limit, "unit": unit, "labs": prof}
+    return out
+
+
 def analyze_convenience_groupings(all_results, ident, lmap):
     """Build per-analyte producer/lab boundary-clustering groupings with full
     statistics. Returns {analyte_key: {...}} or {} if no usable data. Pure read."""
@@ -4825,6 +5664,7 @@ def analyze_convenience_groupings(all_results, ident, lmap):
         sw_near = sum(1 for r in recs if CG_NEAR_LO <= r["pct"] < CG_NEAR_HI)
         sw_over = bands[-1]
         sw_rate = sw_near / total if total else 0.0
+        lab_grids = _cg_lab_grids(recs)          # V18.4: per-lab reporting resolution
         groups = {}
         for r in recs:
             groups.setdefault((r["producer"], r["lab"]), []).append(r)
@@ -4866,7 +5706,7 @@ def analyze_convenience_groupings(all_results, ident, lmap):
                 fisher = _cg_fisher_2x2(near, n - near, sw_near - near,
                                         (total - n) - (sw_near - near))
             cliff = (near >= CG_MIN_NEAR_STRONG and over == 0)
-            round_cluster = _cg_round_cluster(rs)
+            round_cluster, round_cluster_note = _cg_round_cluster(rs, lab_grids)
             low_n = n < CG_MIN_N
             score = _cg_convenience_score(near, n, over, ratio, pval, z, round_cluster, low_n)
             # C-5: sort CHRONOLOGICALLY (parse_date tuple), not lexicographically — string sort put
@@ -4876,7 +5716,8 @@ def analyze_convenience_groupings(all_results, ident, lmap):
                 producer=prod, lab=lab, analyte=disp, unit=unit, limit=limit, program=prog,
                 total=n, near=near, over=over, obs_rate=obs_rate, exp_near=exp, ratio=ratio,
                 pval=pval, z=z, chi2=chi2, chi2_p=chi2_p, fisher=fisher, cliff=cliff,
-                round_cluster=round_cluster, score=score, low_n=low_n,
+                round_cluster=round_cluster, round_cluster_note=round_cluster_note,
+                score=score, low_n=low_n,
                 significant=(pval is not None and pval < 0.05), band_label=_cg_score_band(score, pval),
                 date_lo=dates[0] if dates else "", date_hi=dates[-1] if dates else ""))
         grp_out.sort(key=lambda g: (g["low_n"], -g["score"], g["pval"]))
@@ -4975,6 +5816,68 @@ def _post_render_audit(out_path):
               f"producer LABEL — e.g. p{_g2_bad[0][0]}: '{_g2_bad[0][1]}'. Findings/ranking rows must use the "
               "clean trade name; the identity chain belongs only in the Producer Identity appendix. ABORT.")
         print("=" * 74); sys.exit(2)
+
+
+# ============================================================================
+# V17.6 SECTION-BUFFER REASSEMBLY — reorder the report WITHOUT moving code.
+# ----------------------------------------------------------------------------
+# build_pdf interleaves data computation with story.append, so code blocks can't
+# be physically reordered (it would break cross-block variables). Instead we drop
+# a lightweight _SectionMark sentinel into `story` at each section boundary, then
+# at the very end split `story` on those marks and re-concatenate the segments in
+# the desired output order (dropping the marks). All computation runs in its
+# original order; only the OUTPUT order changes. FAIL-LOUD: a reorder can never
+# silently drop a section or name a section that doesn't exist.
+# ============================================================================
+class _SectionMark:
+    """Sentinel flowable-placeholder marking the start of a named report section in `story`.
+    Removed during _assemble_sections; never reaches doc.build()."""
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+
+def _assemble_sections(items, order=None):
+    """Split `items` on _SectionMark boundaries and re-concatenate segments in `order`
+    (a list of section names), dropping the marks. Content before the first mark is the
+    "_pre" segment. With order=None the original segment order is kept (identity), so a
+    marker-free story passes straight through unchanged.
+
+    FAIL LOUD: every named segment present in `items` MUST end up in the output exactly
+    once (no section silently dropped); `order` may not reference a segment that does not
+    exist; and the output flowable count must equal the input count minus the marks."""
+    segs, seq = {}, []
+    cur = "_pre"
+    segs[cur] = []; seq.append(cur)
+    n_marks = 0
+    for it in items:
+        if isinstance(it, _SectionMark):
+            n_marks += 1
+            cur = it.name
+            if cur not in segs:
+                segs[cur] = []; seq.append(cur)
+            continue
+        segs[cur].append(it)
+    final_order = list(order) if order else list(seq)
+    unknown = [nm for nm in final_order if nm not in segs]
+    if unknown:
+        raise ValueError(f"_assemble_sections: SECTION_ORDER names unknown section(s) {unknown}; "
+                         f"available: {seq}. FAIL LOUD (a reorder must not invent sections).")
+    out, used = [], set()
+    for nm in final_order:
+        if nm in used:
+            raise ValueError(f"_assemble_sections: section {nm!r} listed twice in SECTION_ORDER. FAIL LOUD.")
+        out.extend(segs[nm]); used.add(nm)
+    dropped = [nm for nm in seq if nm not in used]
+    if dropped:
+        raise ValueError(f"_assemble_sections: section(s) {dropped} exist in the story but are NOT in "
+                         f"SECTION_ORDER — that would DROP content. FAIL LOUD (no silent data loss).")
+    expected = len(items) - n_marks
+    if len(out) != expected:
+        raise ValueError(f"_assemble_sections: flowable count changed ({len(out)} != {expected}); "
+                         f"reorder must preserve every flowable. FAIL LOUD.")
+    return out
 
 
 def build_pdf(out_path, report_no, ctx):
@@ -5129,6 +6032,14 @@ def build_pdf(out_path, report_no, ctx):
         story.append(Paragraph(esc(text), ParagraphStyle(
             "subh", parent=miniH, fontSize=13, leading=16, alignment=0, textColor=color,
             spaceBefore=11, spaceAfter=5)))
+
+    # V17.6 §3.2 — the literal "So what does this mean?" plain-English restatement under a statistical /
+    # technical block: what the result means AND what it does NOT prove. Used throughout build_pdf.
+    _SWL = ParagraphStyle("swl", parent=CTX, alignment=0, fontSize=9.5, leading=13,
+                          textColor=colors.HexColor("#4b5563"), spaceBefore=2, spaceAfter=7)
+
+    def sowhat(plain):
+        story.append(Paragraph(f"<b>{SO_WHAT_LABEL}</b> {plain}", _SWL))
 
     def _fit_widths(widths, fill):
         """Adaptive landscape sizing. Use the page width NICELY: every table — main findings AND small
@@ -5401,7 +6312,8 @@ def build_pdf(out_path, report_no, ctx):
            if bool((ctx.get("debug") or {}).get("finding_validation_failed"))
            else ("PASS — every published value re-verified against its own COA", "#1E7E34")),
         Spacer(1, 12),
-        Paragraph(f"<b>{ctx['n_reviewed']:,}</b> products in window &nbsp;•&nbsp; <b>{ctx['n_pub']:,}</b> published findings"
+        Paragraph(f"<b>{ctx['n_reviewed']:,}</b> records analyzed (confirmed in-window COA test date) "
+                  f"&nbsp;•&nbsp; <b>{ctx['n_pub']:,}</b> published findings"
                   f"{' (carried from prior verification — 0 re-verified live this run)' if _is_cache_replay else ''} &nbsp;•&nbsp; "
                   f'<font color="#C0392B"><b>{ctx["n_red"]} Do Not Consume</b></font> &nbsp;•&nbsp; '
                   f'<font color="#E67E22"><b>{ctx["n_org"]} High Caution</b></font> &nbsp;•&nbsp; '
@@ -5496,7 +6408,20 @@ def build_pdf(out_path, report_no, ctx):
 
     # ---------------- EXECUTIVE SUMMARY (dashboard) ----------------
     acct = ctx.get("accounting", {}) or {}
+    story.append(_SectionMark("exec"))
     story.append(H("Executive Summary"))
+    # V17.6 §2.1 — one-line cross-state HEADLINE up front; the full comparison leads the findings below.
+    try:
+        _cs_ym = crossstate_numeric_stats("yeast_mold")
+        _cs_mult = int(round(_cs_ym["ct_value"] / _cs_ym["median"])) if _cs_ym["median"] else 0
+        story.append(Paragraph(
+            f"<b>Connecticut allows about {_cs_mult}× more yeast &amp; mold than its neighbors "
+            "Massachusetts and Rhode Island</b> &mdash; the full state-by-state comparison <b>leads the "
+            "findings below</b> (see “How Connecticut Compares To Every State”).",
+            ParagraphStyle("cshl", parent=CTX, alignment=1, fontSize=11, leading=15,
+                           textColor=colors.HexColor("#10311c"), spaceAfter=6)))
+    except Exception:
+        pass
     story.append(tbl(["Products In Window", "Published Findings", "Do Not Consume", "High Caution",
                       "Moderate Caution", "High Cannabinoid"],
                      [[f"{ctx['n_reviewed']:,}", f"{ctx['n_pub']:,}", str(ctx["n_red"]), str(ctx["n_org"]),
@@ -5579,7 +6504,7 @@ def build_pdf(out_path, report_no, ctx):
         # buckets (analyzed + reused + excluded + ... ) reconcile to the in-window total.
         story.append(Paragraph(
             (lambda inw, an, re_, ex, br: (
-                f'<b>Accounting:</b> in-window {inw:,} = analyzed {an:,} + reused-from-ledger {re_:,} '
+                f'<b>Accounting:</b> approval-date prefilter population {inw:,} = analyzed (confirmed in-window COA test date) {an:,} + reused-from-ledger {re_:,} '
                 f'(skipped, known-clean — NOT excluded) + excluded {ex:,} '
                 f'(out-of-window {_au.get("excluded_out_of_window",0):,}; no confirmable test date '
                 f'{_au.get("excluded_no_test_date",0):,}). '
@@ -5813,6 +6738,7 @@ def build_pdf(out_path, report_no, ctx):
         mif.append(f"<b>{len(ctx['compliance_flags'])}</b> potential compliance review lead(s) (buckets A–D).")
     if not mif:
         mif.append("No result crossed a current CT contaminant limit in this run.")
+    story.append(_SectionMark("mostimportant"))
     story.append(KeepTogether([
         Paragraph("Most Important Findings", ParagraphStyle("mifh", parent=miniH, fontSize=15, alignment=1)),
         Paragraph("The few things to look at first — each is a <b>lead to verify against the live COA</b>, not a conclusion.",
@@ -5870,6 +6796,7 @@ def build_pdf(out_path, report_no, ctx):
     # C3: differentiate this from "Most Important Findings". That box = the specific leads to act on first;
     # this box = the 30-second statewide big-picture (highest single readings, concentration, pattern).
     # Keep the heading with its box, and never split the box across a page boundary.
+    story.append(_SectionMark("snapshot"))
     story.append(KeepTogether([
         Paragraph("Statewide Snapshot (at a glance)", miniH),
         Paragraph("A 30-second statewide overview — the single highest readings, where findings concentrate, "
@@ -5878,6 +6805,7 @@ def build_pdf(out_path, report_no, ctx):
                   ParagraphStyle("snaps", parent=CTX, alignment=1, fontSize=10.5, leading=14, spaceAfter=6)),
         Paragraph("<br/><br/>".join(glance), SUMM_CTR)]))   # TASK 4 — centered, larger, no left bullets
 
+    story.append(_SectionMark("findings"))
     # ---- Parser / Coverage Issues (item 6): report LIMITATIONS surfaced near the top — not findings,
     #      not accusations. Things the program could not fully read/verify, so the reader knows the
     #      coverage boundaries of this report. ----
@@ -5947,20 +6875,22 @@ def build_pdf(out_path, report_no, ctx):
         raise SystemExit(f"B-2 inconsistency: flower-table >45% rows={_impl_tbl} but Section C "
                          f"product-type-mismatch={_sec_c}. One source missed the other — ABORT.")
     if _topf:
-        story.append(Paragraph("Top 100 Highest-Cannabinoid Flower Products (statewide)", miniH))
+        story.append(Paragraph("Top 25 Highest-Cannabinoid Flower Products (statewide)", miniH))
         story.append(Paragraph(
-            "All non-infused flower with an extracted total-cannabinoid value, sorted highest first &mdash; "
-            "<b>no display cap by %</b>. Values above ~45% are biologically implausible for flower (likely an "
-            "OCR/label error or a mislabeled concentrate) and are <b>flagged here and held for the "
-            "Biologically Implausible High THC Flower review</b> (a labeled subset, not the same as this "
-            "highest-values list). Held records are accounted in the Record Accounting table.", CTX))
+            "<b>High cannabinoid content is a label-accuracy review item, not a contamination finding.</b> "
+            "The 25 highest non-infused flower total-cannabinoid values are shown, sorted highest first "
+            f"(of {len(_topf):,} flower records with an extracted value; the full list is in "
+            "<b>Data Exports/high_thc_flower_noninfused.csv</b>). Values above ~45% are biologically "
+            "implausible for flower (likely an OCR/label error or a mislabeled concentrate) and are flagged "
+            "here and held for the Biologically Implausible High THC Flower review. Held records are accounted "
+            "in the Record Accounting table.", CTX))
         def _topf_coa(r):
             if r.get("report_url"):
                 return Paragraph(f'<link href="{esc(r["report_url"])}"><font color="#1155CC"><u><b>'
                                  f'{esc(tcase(r.get("coa_id") or "COA"))}</b></u></font></link>', coacell)
             return Paragraph('<font color="#C0392B"><b>Missing — Verify</b></font>', coacell)
         _tf_rows = []
-        for i, r in enumerate(_topf, 1):
+        for i, r in enumerate(_topf[:25], 1):   # V17.6 §5.2 — display the top 25 (full list in the CSV export)
             _imp = ' <font color="#b00020">(implausible)</font>' if r["implausible"] else ""
             _tf_rows.append([Paragraph(str(i), cellc), Paragraph(esc(r["producer"]), cell),
                              Paragraph(esc(tcase(r["product"])), cell), Paragraph(esc(r["lab"]), cell),
@@ -6194,9 +7124,7 @@ def build_pdf(out_path, report_no, ctx):
                            spaceBefore=10, spaceAfter=10)))
 
         # Prominent, color-coded "what changed" tag leading each case head.
-        _CHG_TAG = {"compliance_changed": ("#C0392B", "RESULT CHANGED — compliance outcome"),
-                    "result_changed": ("#9A6B00", "RESULT CHANGED"),
-                    "metadata_only": ("#5b6b7a", "METADATA ONLY — results identical")}
+        _CHG_TAG = CHANGE_TAGS
 
         def case_block(i, c):
             sc = SEVCOL.get(c["severity"], "#555555")
@@ -6364,16 +7292,77 @@ def build_pdf(out_path, report_no, ctx):
             flow.append(Spacer(1, 8))
             return flow
 
-        # EVERY case — regardless of severity — renders as a full per-case block so each one is
-        # actually usable: test dates, the numeric difference, a timeline, and LIVE clickable COA
-        # links for both records. (A bare summary table with no dates/links is not actionable.)
-        CASE_CAP = 60
-        for i, c in enumerate(items[:CASE_CAP], 1):
-            story.extend(case_block(i, c))
-        if len(items) > CASE_CAP:
-            story.append(Paragraph(f"Showing the {CASE_CAP} highest-severity of {len(items)} review leads above; "
-                                   "the complete list, with dates and COA links, is in "
-                                   "<b>Data Exports/conflicting_coa_results.csv</b>.", CTX))
+        # V17.6 §5.3 — DENSE single-row-per-case table (supersedes the stacked per-case `case_block`,
+        # which is kept defined above but no longer called). EVERY case and EVERY field is retained, inline;
+        # the long legitimate-explanations + non-remediable rationale live ONCE in the two intro blocks below
+        # (not repeated per row). Full page width (within reason — generous columns) and the COA stays a LIVE,
+        # clickable blue link. No case cap: a dense row fits ~12/page, so all cases show without truncation.
+        intro_box(
+            "<b>Why this matters to you (the consumer).</b> Each product is a single line in the Connecticut "
+            "registry. When more than one lab report (COA) exists for that one line and the numbers disagree, a "
+            "shopper looking it up can’t tell which result is the true one. That confusion is what we’re flagging "
+            "— so a human can determine which COA is correct.", color="#2c3e50")
+        intro_box(
+            "<b>Why a reversal is biologically / chemically improbable.</b> Heavy metals are elements — ordinary "
+            "cannabis remediation (heat, irradiation, ozone, radio frequency, drying) cannot remove them, so a "
+            "failing metal result followed by a later pass on the same lot is chemically implausible without "
+            "documented retesting and chain of custody. Mold can be reduced, but the toxins it already produced are "
+            "heat-stable and remain. And a single COA cannot be both a “pass” summary and a “fail” on a regulated "
+            "test. These are reasons to verify, not accusations.", color="#7a5c00")
+
+        def _mres(m, show_pct=False):
+            v = clean_value(m.get("value"), m.get("unit", "")) if m.get("value") is not None else (m.get("status") or "—")
+            stc = {"FAIL": "#C0392B", "DETECTED": "#C0392B", "PASS": "#1E7E34", "ND": "#1E7E34"}.get(m.get("status"), "#555")
+            s = f'{esc(str(v))} <font color="{stc}"><b>{esc(m.get("status") or "")}</b></font>'
+            sub = []
+            if m.get("limit") is not None:
+                sub.append("limit " + esc(clean_value(m.get("limit"), m.get("unit", ""))))
+            try:
+                if show_pct and m.get("value") is not None and m.get("limit"):
+                    sub.append(f"{round(float(m['value']) / float(m['limit']) * 100)}% of limit")
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+            if sub:
+                s += f'<br/><font size="7" color="#777">{" · ".join(sub)}</font>'
+            return Paragraph(s, cell)
+
+        crows = []
+        for i, c in enumerate(items, 1):
+            a, b = c["lab1"], c["lab2"]
+            sc = SEVCOL.get(c["severity"], "#555555")
+            _ccol, _ctag = _CHG_TAG.get(c.get("change_class"), ("#555", "Review"))
+            analyte = Paragraph(
+                f'<font color="{sc}"><b>{esc(c["category"])}</b></font>'
+                f'<br/><font size="7" color="{sc}">{esc(c["severity"])}</font>'
+                f' <font size="7" color="{_ccol}">· {esc(_ctag.split("—")[0].strip())}</font>'
+                + ('<br/><font size="7" color="#C0392B"><b>fail → later pass</b></font>' if c.get("fail_then_pass") else ''),
+                cell)
+            prod = Paragraph(
+                f'<b>{esc(c["product"] or "—")}</b>'
+                + (f' <font size="8">— {esc(c["strain"])}</font>' if c.get("strain") and c["strain"].lower() not in (c["product"] or "").lower() else '')
+                + f'<br/><font size="8">{esc(producer_short(c["members"][0]["p"], ident) or c.get("producer") or "—")}</font>'
+                + (f'<br/><font size="7" color="#666">Lot/ID {esc(c["shared_id"])}</font>' if c.get("shared_id") else ''),
+                cell)
+            fa, fb = a.get("status") in ("FAIL", "DETECTED"), b.get("status") in ("FAIL", "DETECTED")
+            if fb and not fa:                      # always show the FAILING side first (the "earlier/failing" column)
+                a, b = b, a
+            labs = Paragraph(
+                f'{esc(a.get("lab") or "—")} <font size="7" color="#777">({esc(a.get("date_str") or "?")})</font>'
+                f'<br/>{esc(b.get("lab") or "—")} <font size="7" color="#777">({esc(b.get("date_str") or "?")})</font>', cell)
+            _links = []
+            for _m, _lbl in ((a, "A"), (b, "B")):
+                if _m.get("coa_url") and getattr(_m.get("p"), "report_url", ""):
+                    _links.append(f'{_lbl}:&nbsp;' + coa(_m["p"]))
+            coas = Paragraph("<br/>".join(_links) or "—", coacell)
+            crows.append([Paragraph(str(i), cellc), analyte, prod,
+                          _mres(a, show_pct=True), _mres(b), labs, coas])
+        story.append(tbl(["#", "Analyte · Severity · Changed", "Product · Producer · Lot/ID",
+                          "Failing / earlier result", "Later result", "Labs & test dates", "COA(s)"],
+                         crows,
+                         [0.32*inch, 1.55*inch, 2.45*inch, 1.5*inch, 1.5*inch, 1.7*inch, 1.35*inch],
+                         hc=hcol, band="#f6f6f6", big=True, aligns=["C", "L", "L", "L", "L", "L", "L"]))
+        story.append(Paragraph(f"All {len(items)} conflicting-COA review case(s) shown above (one row each); the "
+                               "same data with full COA links is in <b>Data Exports/conflicting_coa_results.csv</b>.", CTX))
         story.append(Paragraph("Validation &amp; self-audit: This section flags document-level discrepancies "
                                "only. It does not prove intent, misconduct, remediation, or unlawful conduct "
                                "without further verification.", note_st))
@@ -6453,6 +7442,9 @@ def build_pdf(out_path, report_no, ctx):
 
     # ---------------- FLAGGED FINDINGS BY PRODUCER (directly under Executive Summary) ----------------
     story.append(H("Flagged Findings by Producer"))
+    sowhat("<b>How to read this:</b> a higher flag rate means more of that producer's products crossed a watch "
+           "line in this window. It is <b>not</b> a safety ranking and <b>not</b> proof of wrongdoing; a small "
+           "sample (marked) is unreliable, and each flag is still a lead to verify against the COA.")
     # TASK 7 — ranked + tier-banded hierarchy. Sort DESCENDING by % Flagged (of window); state the sort and
     # the band cutoffs in the caption so the grouping is reproducible, not arbitrary.
     intro_box("Counts of published findings per producer, <b>ranked by % Flagged (of window), highest first</b> — "
@@ -6506,6 +7498,9 @@ def build_pdf(out_path, report_no, ctx):
         trend_note(_freq_line(pc, tot) + extra)
 
     story.append(H("Lab Trends"))
+    sowhat("<b>How to read this:</b> a higher count means more flagged results passed through that lab in this "
+           "window — which can simply reflect testing more products. It is <b>not</b> a judgment of the lab and "
+           "<b>not</b> proof of any problem; it is context for a human reviewer.")
     rows = [[Paragraph(esc(r["lab"]), cell), Paragraph(str(r["flagged"]), cellr),
              Paragraph(str(r["thc"]), cellr), Paragraph(esc(r["top"]), cell)]
             for r in ctx["lab_rows"]]
@@ -6550,25 +7545,109 @@ def build_pdf(out_path, report_no, ctx):
                  "cadmium": "CannaScope threshold = 50% of the COA's Connecticut legal limit.",
                  "lead": "CannaScope threshold = 50% of the COA's Connecticut legal limit.",
                  "mercury": "CannaScope threshold = 50% of the COA's Connecticut legal limit."}
+    # V17.6 §5.1 — per-category template: a plain "What this is" line + an embedded cross-state
+    # "Would this have passed in other states?" block driven by THIS category's REAL flagged readings.
+    _catL = ParagraphStyle("catL", parent=CTX, alignment=0, fontSize=10, leading=13.5)
+    _verifyL = ParagraphStyle("verL", parent=CTX, alignment=0, fontSize=9.5, leading=13,
+                              textColor=colors.HexColor("#555"))
+    _PE_PURPLE = colors.HexColor("#7D3C98")
+
+    def _passed_elsewhere(key, title, readings):
+        subhead("Would this have passed in other states?", color=_PE_PURPLE)
+        nums = sorted([r for r in (readings or []) if isinstance(r, (int, float)) and not isinstance(r, bool)],
+                      reverse=True)
+        cat = {"tymc": "yeast_mold", "aerobic": "aerobic", "mycotoxins": "mycotoxins",
+               "thc_potency": "thc_potency"}.get(key)
+        if cat and cat in CROSS_STATE_NUMERIC and nums:
+            unit = CROSS_STATE_NUMERIC[cat]["unit"]
+            hi, lo = nums[0], nums[-1]
+            pf_lo = crossstate_passfail(cat, lo)
+            s = crossstate_numeric_stats(cat)
+            other_pass = [x for x in pf_lo["passes"] if x != "CT"]
+            msg = f"We flagged readings up to <b>{hi:,.0f} {esc(unit)}</b>. "
+            if "CT" in pf_lo["passes"] and pf_lo["fails"]:
+                msg += (f"A reading of <b>{lo:,.0f} {esc(unit)}</b> <b>passes in Connecticut</b> but "
+                        f"<b>would FAIL in {', '.join(pf_lo['fails'])}</b>"
+                        + (f" (it would still pass in {', '.join(other_pass)})" if other_pass else "") + ". ")
+            elif pf_lo["passes"]:
+                msg += f"A reading of <b>{lo:,.0f} {esc(unit)}</b> passes in every reference state with a numeric limit. "
+            if not crossstate_passfail(cat, hi)["passes"]:
+                msg += "Our highest flagged reading <b>fails everywhere</b> that sets a numeric limit. "
+            if s["median"]:
+                _m = int(round(s["ct_value"] / s["median"]))
+                if _m >= 2:
+                    msg += (f"Why: the reference median limit is <b>{s['median']:,.0f} {esc(unit)}</b> — Connecticut "
+                            f"allows about {_m}× the median, so stricter states flag readings Connecticut permits.")
+                else:
+                    msg += (f"Why: Connecticut's <b>{s['ct_value']:,.0f} {esc(unit)}</b> sits near the reference "
+                            f"median of {s['median']:,.0f}.")
+            story.append(Paragraph(msg, _catL))
+        elif key in ("arsenic", "cadmium", "lead", "mercury"):
+            d = CROSS_STATE_METALS["elements"][key]
+            ma = (d.get("MA") or {}).get("v")
+            hi = nums[0] if nums else None
+            if ma:
+                msg = (f"Connecticut judges {esc(title.lower())} against each COA's own printed limit; "
+                       f"Massachusetts and Rhode Island use a fixed all-uses limit of <b>{ma:,.0f} µg/kg</b>. ")
+                if hi is not None:
+                    msg += (f"Our highest flagged reading was <b>{hi:,.0f} µg/kg</b> — that would "
+                            + ("<b>FAIL</b>" if hi > ma else "<b>PASS</b>") + " the Massachusetts / Rhode Island limit.")
+            else:
+                msg = f"Connecticut judges {esc(title.lower())} against each COA's own printed limit."
+            story.append(Paragraph(msg, _catL))
+        elif key == "chromium":
+            crv = CROSS_STATE_METALS["elements"]["chromium"]["CT"]["v"]
+            story.append(Paragraph("Massachusetts and Rhode Island do <b>not test chromium at all</b>, so there "
+                         "is no pass/fail there to compare — Connecticut is one of only a few states that test it "
+                         f"(observed COA limit ~{crv:,.0f} µg/kg).", _catL))
+        elif key in ("pathogen", "pathogens"):
+            story.append(Paragraph("Connecticut requires <b>Aspergillus be not detected</b>. Massachusetts and "
+                         "Rhode Island do not test for Aspergillus, so this would not even be checked there — "
+                         "Connecticut is stricter. Salmonella and STEC are zero-tolerance in nearly every state.", _catL))
+        else:
+            story.append(Paragraph("See “How Connecticut Compares To Every State” above for the state-by-state limits.", _catL))
+        story.append(Paragraph("<b>How to verify:</b> check this against the live COA linked in the last column "
+                               "of the table above.", _verifyL))
+
     nsf = []
+    _metal_keys = ("arsenic", "cadmium", "lead", "mercury", "chromium")
+    _metal_parent_done = False
     for key, title in ANALYTE_TABLES:
         items = ai[key]
         if not items:
             nsf.append((title, next((c for c in ctx["zero"] if c["category"] == title), None))); continue
         top_p, top_d = items[0]
-        story.append(H(f"{title} Findings"))
+        if key in _metal_keys:
+            if not _metal_parent_done:
+                story.append(H("Heavy Metals (Elements)"))
+                intro_box("Heavy metals are <b>elements</b> — ordinary cannabis remediation cannot remove them. "
+                          "Connecticut tests five (arsenic, cadmium, lead, mercury, and chromium); most states — "
+                          "including Massachusetts and Rhode Island — test only the big four. Each metal below is "
+                          "one sub-section, judged against the action limit printed on its own COA.")
+                _metal_parent_done = True
+            subhead(title, color=NAVY)
+        else:
+            story.append(H(f"{title} Findings"))
+        _pd = plain_def("yeast_mold" if key == "tymc" else key)
+        if _pd:
+            story.append(Paragraph(f"<b>What this is.</b> {esc(_pd)}", _catL))
         story.append(Paragraph(f"{esc(LIMIT_CTX.get(key,''))} &nbsp; {len(items)} flagged · highest "
                                f"{esc(clean_value(top_d.get('value'), top_d.get('unit','')))} "
                                f"({esc(tcase(top_p.product_name))}, {esc(producer_short(top_p, ident))}).", CTX))
         story.append(rich_table(items))
         overflow_note(len(items), "severity_" + re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") + ".csv")
         trend_note(cat_trend(items))
+        _passed_elsewhere(key, title, [d.get("value") for (_p, d) in items])
 
     if ctx["mycotoxins"]:
         story.append(H("Mycotoxin Findings"))
+        if plain_def("mycotoxins"):
+            story.append(Paragraph(f"<b>What this is.</b> {esc(plain_def('mycotoxins'))}", _catL))
         story.append(Paragraph("Aflatoxins / ochratoxin A. CannaScope threshold = 50% of the CT legal limit.", CTX))
         story.append(rich_table(ctx["mycotoxins"]))
         overflow_note(len(ctx["mycotoxins"]), "CannaScope_CT_V15_Validated_Flagged.csv")
+        _passed_elsewhere("mycotoxins", "Mycotoxins",
+                          [d.get("value") for (_p, d) in ctx["mycotoxins"] if isinstance(d, dict)])
     else:
         nsf.append(("Mycotoxins", next((c for c in ctx["zero"] if c["category"] == "Mycotoxins"), None)))
     if ctx["solvents"]:
@@ -6609,6 +7688,7 @@ def build_pdf(out_path, report_no, ctx):
         story.append(tbl(["#", "Product", "Testing Date", "Producer", "Pathogen", "COA"], rows,
                          [0.4*inch, 3.2*inch, 0.95*inch, 2.8*inch, 2.0*inch, 1.2*inch]))
         overflow_note(len(ctx["pathogens"]), "CannaScope_CT_V15_Validated_Flagged.csv")
+        _passed_elsewhere("pathogens", "Pathogens", [])
     else:
         nsf.append(("Pathogens", next((c for c in ctx["zero"] if c["category"] == "Pathogens"), None)))
 
@@ -6652,10 +7732,19 @@ def build_pdf(out_path, report_no, ctx):
     high_flower = [(p, val) for (p, _k, val) in tf if id(p) not in _imp_ids and id(p) not in _mm_ids]
 
     # ---- A. Biologically Implausible High THC Flower Review ----
-    story.append(H("A. Biologically Implausible High THC Flower Review", color=AQUA))
-    intro_box("Non-infused flower whose <b>verified</b> Total THC is above 35% — <b>biologically implausible</b> for "
-              "dry flower, so this is a label-accuracy <b>review signal, "
-              "not a contaminant/safety finding and not an accusation</b>. Total THC is computed from the COA's own "
+    story.append(H("A. Flower Above the 35% Adult-Use Cap With a Non-Medical Registration — Review Lead",
+                   color=AQUA))
+    intro_box("Non-infused flower whose <b>verified</b> Total THC is above 35% <b>and whose DCP registration does "
+              "NOT restrict it to medical patients</b> (registered dual-market, “Legacy”, or no designation). "
+              "<b>This is a registration-consistency review lead — not a contaminant/safety finding, not a "
+              "potency violation, and not an accusation.</b> Connecticut’s 35% limit prohibits <i>adult-use</i> "
+              "sale only; flower above it is restricted to qualifying patients, and DCP’s practice is that such "
+              "product carries a <b>medical-only registration</b> (DCP Notice 2025-10-09 describes re-registering "
+              "30–35% flower from “medical only” to dual-market when the cap rose; DCP Notice 2026-09-29 "
+              "confirms licensees must keep “potencies” restricted “to medical patients”). So a reading above "
+              "35% identifies <b>medical-only product</b>; those rows appear in A-1 below. A row appears HERE only "
+              "where the registration and the potency restriction appear to disagree, which may equally be a "
+              "registration-update lag, a label/potency reporting issue, or a parse artifact. Total THC is computed from the COA's own "
               "components (0.877 &#215; THCA + &#916;9-THC), not a possibly-inflated COA-stated figure (older AltaSci "
               "COAs printed 'Total THC' without the 0.877 factor, ~2&#215; too high); the Basis column shows "
               "COA-verified vs computed. Impossible-math and product-type-mismatch cases are split out into sections "
@@ -6678,8 +7767,104 @@ def build_pdf(out_path, report_no, ctx):
         story.append(Paragraph("No non-infused flower exceeded the 35% review threshold (excluding impossible-math "
                                "and product-type-mismatch cases) this run.", cellc))
 
+    # ===== V18.1 RECONCILIATION: rows WITHHELD from the adult-use potency review, and WHY =====
+    # Nothing is silently dropped. Every >35% (and <=45%) flower-classified row appears either in
+    # Section A above or in exactly one bucket below, and the arithmetic is printed.
+    _med_only = ctx.get("potency_medical_only_flower") or []
+    _type_conf = ctx.get("potency_typeconflict") or []
+    _lead = len(high_flower)
+    _gt35_total = _lead + len(_med_only) + len(_type_conf)
+    story.append(Paragraph(
+        f"<b>Reconciliation of flower rows above the 35% adult-use cap.</b> "
+        f"<b>{_gt35_total}</b> non-infused-flower record(s) read above 35% Total THC (and at or below the "
+        f"~45% implausibility line) this run. Of those, <b>{len(_med_only)}</b> are registered "
+        f"<b>Medical Marijuana Only</b> — restricted to qualifying patients exactly as the potency rule "
+        f"requires, and therefore <b>lawful</b> (Section A-1); <b>{_lead}</b> carry a registration that does "
+        f"not restrict them to medical patients and are listed above as a registration-consistency review "
+        f"lead; and <b>{len(_type_conf)}</b> are held for product-type review (Section A-2). "
+        f"{_lead} + {len(_med_only)} + {len(_type_conf)} = {_gt35_total}. "
+        f"<b>None of these is a contaminant finding, and a high cannabinoid reading is never treated as "
+        f"contamination.</b>", _catL))
+
+    if _med_only:
+        subhead("A-1. Medical-Only Cannabis Flower Above the Adult-Use Cap — lawful, reported for transparency",
+                color=_PE_PURPLE)
+        intro_box("These records are non-infused flower above the 35% adult-use Total-THC cap that <b>are "
+                  "registered with DCP as “Medical Marijuana Only”</b>. Connecticut’s cap prohibits a cannabis "
+                  "establishment from selling such flower <b>to consumers</b>, while expressly excepting sales to "
+                  "qualifying patients, qualifying out-of-state patients, caregivers and qualifying out-of-state "
+                  "caregivers. DCP’s own notices confirm the registration tracks the cap: the 2025-10-09 notice "
+                  "sets out how to re-register product that was “medical only prior to October 1st but [is] now "
+                  "permitted for sale in the Adult Use market” once the cap rose to 35%, and the 2026-09-29 "
+                  "BioTrack notice states licensees remain responsible for “restricting certain products and "
+                  "potencies to medical patients” and for ensuring medical-only product “are sold as such”. "
+                  "<b>These are therefore lawful, correctly-registered medical products, NOT violations and NOT "
+                  "safety findings.</b> They are listed so the public record shows where high-potency flower sits "
+                  "in the medical market. The official market designation comes from the <b>Brand Registration "
+                  "Certificate</b> (DCP Notice 2024-01-05) — never inferred from potency or product name. "
+                  "<b>Provenance limits, stated plainly:</b> the designation is read verbatim from the "
+                  "public CT Cannabis Product Registry (data.ct.gov <i>egd5-wb6r</i>), column "
+                  "“Market”, as retrieved for this run. DCP publishes <b>no per-product Brand "
+                  "Registration Certificate document</b> and <b>no designation history</b>, and the "
+                  "dataset metadata carries <b>no published definition</b> for that column — so the "
+                  "value is current-as-retrieved and <b>cannot be pinned to each COA’s test date</b>. "
+                  "Corroboration: comparing this run’s snapshot against a June 2026 snapshot, every "
+                  "designation present in both was unchanged. CannaScope does <b>not</b> derive this "
+                  "field from potency — verified statewide: 13.1% of flower at or below 35% is "
+                  "registered medical-only, and 77% of flower above 35% across the whole registry is "
+                  "<i>not</i>, so the field is demonstrably not a function of THC.",
+                  color="#4A2A6B")
+        _rows = [[Paragraph(f'<b>{i}</b>', cellc),
+                  Paragraph(esc(tcase(p.product_name)), cell), Paragraph(pr(p), cell), td(p),
+                  Paragraph(f'<b>{val:g}%</b>', cellr),
+                  Paragraph(f"{val - THC_REVIEW_PCT:.1f}", cellr),
+                  Paragraph("Medical Marijuana Only", cell), coa_cell(p)]
+                 for i, (p, _k, val, st) in enumerate(_med_only[:MAX_TABLE_ROWS], 1)]
+        story.append(tbl(["#", "Product", "Producer", "Tested", "Total THC", "Over 35% by",
+                          "Market designation (registry)", "COA"],
+                         _rows, [0.3*inch, 2.7*inch, 1.8*inch, 0.85*inch, 0.95*inch, 0.85*inch,
+                                 2.75*inch, 1.1*inch],
+                         hc=_PE_PURPLE, band="#ece4f5",
+                         aligns=["C", "L", "L", "C", "R", "R", "L", "C"]))
+        overflow_note(len(_med_only), "medical_only_flower_above_cap.csv")
+
+    if _type_conf:
+        subhead("A-2. Held — product-type evidence conflict (not analyzed as ordinary flower)", color=_PE_PURPLE)
+        intro_box("For these records the <b>official registered dosage form</b> indicates ordinary flower, but the "
+                  "product name indicates an infused, concentrate or vape product. An infused preroll can lawfully "
+                  "assay far above ordinary dry-flower levels, so treating these as implausible flower would be a "
+                  "classification error. The official form outranks the name, but a name that <b>contradicts</b> it "
+                  "is a conflict rather than a tiebreak — so these are <b>held for product-type review</b> and are "
+                  "neither published as flower nor silently reclassified as infused. Resolution requires the Brand "
+                  "Registration Certificate's product category or DCP guidance.", color="#4A2A6B")
+        _rows2 = [[Paragraph(f'<b>{i}</b>', cellc),
+                   Paragraph(esc(tcase(p.product_name)), cell), Paragraph(pr(p), cell), td(p),
+                   Paragraph(f'<b>{val:g}%</b>', cellr),
+                   Paragraph(esc(tcase(getattr(p, "dosage_form", "") or "—")), cell), coa_cell(p)]
+                  for i, (p, _k, val) in enumerate(_type_conf[:MAX_TABLE_ROWS], 1)]
+        story.append(tbl(["#", "Product", "Producer", "Tested", "Total THC",
+                          "Official dosage form (registry)", "COA"],
+                         _rows2, [0.3*inch, 2.8*inch, 1.9*inch, 0.9*inch, 1.0*inch, 3.3*inch, 1.1*inch],
+                         hc=_PE_PURPLE, band="#ece4f5", aligns=["C", "L", "L", "C", "R", "L", "C"]))
+        overflow_note(len(_type_conf), "high_thc_flower_noninfused.csv")
+
+    # V17.6 §5.1 — THC potency is a LABEL-ACCURACY review, not a contaminant; embedded cross-state context.
+    story.append(Paragraph(f"<b>What this is.</b> {esc(plain_def('thc_potency'))}", _catL))
+    subhead("Would this have passed in other states?", color=_PE_PURPLE)
+    _thc_cs = crossstate_numeric_stats("thc_potency")
+    story.append(Paragraph(
+        f"Connecticut caps adult-use flower at <b>{_thc_cs['ct_value']:.0f}% Total THC</b> (raised from 30% on "
+        "2025-10-01). Most states — including Massachusetts, Rhode Island, California and New York — have "
+        "<b>no flower percent cap at all</b> (they limit edibles per serving instead), so a high-potency flower "
+        "flagged here would not be capped there. This is a <b>labeling-accuracy review, not a contamination "
+        "finding</b>.", _catL))
+    story.append(Paragraph("<b>How to verify:</b> check the Total THC against the product's live COA.", _verifyL))
+
     # ---- SECTION 5A — Inaccurate Laboratory Math Detection (named data-integrity review section) ----
     story.append(H("B. Inaccurate Laboratory Math Detection — Laboratory Data Consistency Flags", color=RED))
+    sowhat("These are COAs whose OWN numbers are internally impossible (for example, Total THC reported above "
+           "Total Cannabinoids). It points to a likely transcription or reading error to re-check — it does "
+           "<b>NOT</b> mean the product is unsafe, and it is <b>not an accusation</b> against the producer.")
     intro_box("<b>Data-integrity alerts — held OUT of findings and routed to manual re-read</b>, NOT software/"
               "parser errors and NOT contaminant/safety findings or accusations against the producer (the "
               "inconsistency is in the COA's own reported numbers). The system flags where a single COA's "
@@ -6754,6 +7939,336 @@ def build_pdf(out_path, report_no, ctx):
     # they were pure potency listings — high potency is expected by design and is not a finding.
     # Contaminant analysis for vapes/extracts (if tested) still appears in the contaminant sections.
 
+    # ---------------- HEAVY-METAL EXTRACTION GAP (V18.5 §4) ----------------
+    _mg = ctx.get("metal_gap_summary") or {}
+    if _mg:
+        subhead("Heavy-Metal Panel Extraction Coverage — case-level gap inventory", color=NAVY)
+        intro_box(
+            "Panel-level coverage for each heavy metal: how many COAs <b>report on</b> the metal versus "
+            "how many yielded a <b>parsed numeric value</b>. <b>An unextracted panel is an UNKNOWN. It "
+            "is never treated as a zero, a non-detect or a pass</b>, and it is excluded from findings "
+            "rather than counted as clean. Every individual gap case, with a diagnosed reason and a "
+            "clickable COA, is listed in <i>Data Exports/heavy_metal_extraction_gaps.csv</i>.",
+            color="#1F3B73")
+        _mgr = [[Paragraph(f"<b>{esc(k.title())}</b>", cell),
+                 Paragraph(f"{v['reported_panels']:,}", cellr),
+                 Paragraph(f"{v['parsed_panels']:,}", cellr),
+                 Paragraph(f"<b>{v['gap_panels']:,}</b>", cellr),
+                 Paragraph(("—" if v["pct_parsed"] is None else f"{v['pct_parsed']:.1f}%"), cellr)]
+                for k, v in sorted(_mg.items())]
+        story.append(tbl(["Metal", "COAs reporting the panel", "Panels parsed",
+                          "Panels UNEXTRACTED (unknown)", "% parsed"],
+                         _mgr, [1.6*inch, 2.1*inch, 1.5*inch, 2.2*inch, 1.1*inch],
+                         hc=NAVY, band="#e8eef8", aligns=["L", "R", "R", "R", "R"]))
+        story.append(Paragraph(
+            f"<b>Total unextracted heavy-metal panels this run: "
+            f"{sum(v['gap_panels'] for v in _mg.values()):,}.</b> These are reported-but-unread "
+            "panels, overwhelmingly on image-only or OCR-degraded documents and layouts the parser "
+            "does not yet match. They represent missing information, not clean results.", _catL))
+
+    # ---------------- COA DOCUMENT FORENSICS (V18.5) ----------------
+    _fx = ctx.get("coa_forensics") or []
+    _fstat = ctx.get("forensic_stats") or {}
+    story.append(PageBreak())
+    story.append(H("Multiple / Conflicting COA Records — Document Forensics", color=RED))
+    intro_box(
+        "For records where more than one COA exists for the same physical lot, or where a pass/fail "
+        "status or analyte value changed, this section compares the <b>source documents themselves</b> "
+        "— file hashes, PDF timestamps and producing software — and reconstructs a chronology. "
+        "<b>Deep metadata extraction runs only on cases already flagged</b> by the conflict detector, "
+        "never on every COA. <b>Read the interpretive rule carefully: a PDF timestamp is not a "
+        "laboratory event.</b> A PDF “last modified” date records when the FILE was written — a "
+        "re-render, a portal re-export or a scan — and is <b>not</b> evidence that a laboratory "
+        "changed a test result. Retrieval timestamps are ours, not the laboratory's. <b>Legitimate "
+        "retesting, remediation and document regeneration produce exactly these signatures, so "
+        "nothing here is evidence of fraud, manipulation or wrongdoing.</b>", color="#7a1f17")
+    # ---- FORENSIC METADATA SUMMARY (brief §7) ----
+    _sum_rows = [
+        ["Candidate conflict cases in this window", f"{_fstat.get('cases_total', 0):,}"],
+        ["Cases forensically examined", f"{_fstat.get('cases_examined', 0):,}"],
+        ["Cases queued for a later run (not hidden)", f"{_fstat.get('pending_queued', 0):,}"],
+        ["Documents examined", f"{_fstat.get('docs_examined', 0):,}"],
+        ["Source documents PRESERVED and read", f"{_fstat.get('docs_available', 0):,}"],
+        ["Documents with no recoverable source", f"{_fstat.get('docs_missing', 0):,}"],
+        ["Documents re-fetched this run (targeted)", f"{_fstat.get('docs_refetched', 0):,}"],
+        ["New originals added to the preservation store", f"{_fstat.get('docs_preserved_new', 0):,}"],
+        ["Metadata records reused unchanged (hash-keyed)", f"{_fstat.get('reused_from_store', 0):,}"],
+        ["Metadata fields successfully extracted", f"{_fstat.get('metadata_fields_extracted', 0):,}"],
+        ["Metadata review signals raised", f"{_fstat.get('anomaly_signals', 0):,}"],
+        ["Actual PASS/FAIL status reversals", f"{_fstat.get('status_reversals', 0):,}"],
+        ["Identity-matching errors (not the same lot)", f"{_fstat.get('identity_mismatches', 0):,}"],
+        ["Cases left UNRESOLVED on the evidence", f"{_fstat.get('unresolved_cases', 0):,}"],
+        ["Originals in the preservation store (all runs)", f"{_fstat.get('manifest_versions', 0):,}"],
+        ["Digitally signed documents found", f"{_fstat.get('signed_documents', 0):,}"],
+        ["Post-signing modification DETERMINED", f"{_fstat.get('post_signing_modification_detected', 0):,}"],
+        ["HTTP Last-Modified captured on re-fetch", f"{_fstat.get('http_last_modified_captured', 0):,}"],
+        ["HTTP ETag captured on re-fetch", f"{_fstat.get('http_etag_captured', 0):,}"],
+        ["Server metadata backfilled by HEAD (no re-download)", f"{_fstat.get('http_backfilled', 0):,}"],
+        ["Documents whose source offers NO version validator",
+         f"{_fstat.get('http_source_offers_no_validator', 0):,}"],
+    ]
+    subhead("Forensic Metadata Summary", color=RED)
+    story.append(tbl(["Measure", "Count"],
+                     [[Paragraph(esc(k), cell), Paragraph(f"<b>{v}</b>", cellr)] for k, v in _sum_rows],
+                     [5.6*inch, 1.3*inch], hc=RED, band="#fbeae8", aligns=["L", "R"]))
+    story.append(Paragraph(
+        f"<b>Population searched.</b> {_fstat.get('fingerprints_searched', 0):,} per-COA comparison "
+        f"fingerprints spanning every run recorded in this installation were searched. A further "
+        f"<b>{_fstat.get('cross_run_cases_outside_window', 0):,}</b> case(s) were detected across the "
+        f"full historical store but fall <b>outside this report window</b>, so they are not published "
+        f"here — they are not absent, merely out of scope for these dates, and they remain "
+        f"available as comparison evidence. Complete per-document records, including full SHA-256 "
+        f"values and raw metadata, are in <i>Data Exports/coa_conflict_forensics.csv</i>; the "
+        f"preservation manifest is <i>COA Forensic Manifest.json</i> and any deferred cases are "
+        f"listed in <i>COA Forensic Queue.json</i>.", _catL))
+    if not _fx:
+        story.append(Paragraph(
+            "<b>ZERO conflicting-COA cases were detected inside this report window.</b> That is a "
+            "measured result over the population described above, not an absence of searching.", _catL))
+    else:
+        for _i, _e in enumerate(_fx, 1):
+            _c = _e["case"]
+            _ccol, _ctag = CHANGE_TAGS.get(_c.get("change_class"), ("#555", "Review"))
+            subhead(f"{_i}. {tcase(_c.get('product') or '(product not stated)')} — "
+                    f"{esc(_c.get('analyte') or _c.get('category') or 'record')} "
+                    f"[{esc(_c.get('severity') or 'n/a')}]", color=RED)
+            story.append(Paragraph(
+                f'<font color="{_ccol}"><b>{esc(_ctag)}</b></font><br/>'
+                f"<b>Producer:</b> {esc(_c.get('producer') or '—')} &nbsp;·&nbsp; "
+                f"<b>Product type:</b> {esc(_c.get('product_type') or '—')}<br/>"
+                f"<b>Shared identifiers:</b> {esc(_c.get('shared_id') or '—')}<br/>"
+                f"<b>Identity verdict:</b> {esc((_c.get('identity_verdict') or 'n/a').replace('_', ' '))}"
+                + (f" — {esc(_c.get('identity_reason'))}" if _c.get("identity_reason") else "")
+                + f"<br/><b>Document relationship:</b> {esc('; '.join(_e['labels']))}"
+                + f"<br/><b>Evidence confidence:</b> {esc(_e['confidence'])}"
+                + f"<br/><b>What changed:</b> {esc(_c.get('change_label') or '—')}"
+                + (f" &nbsp;·&nbsp; {esc(_c.get('diff') or '')}" if _c.get("diff") else "")
+                + ("<br/><b>Content comparison:</b> byte hashes differ but the normalized text "
+                   "content is IDENTICAL — the same certificate regenerated into a new PDF, not an "
+                   "amended result." if _e.get("content_identical") else "")
+                + ("<br/><b>Content comparison:</b> the preserved documents are byte-identical."
+                   if _e.get("hash_identical") else ""), _catL))
+            _mrows = []
+            for _m in (_c.get("members") or [])[:12]:
+                _reg = (_m.get("cfp") or {}).get("reg") or ""
+                _d = (_e["docs"] or {}).get(_reg) or {}
+                _pm = _d.get("info") or {}
+                _xm = _d.get("xmp") or {}
+                _cre, _ctz = _pdf_date_parse(_pm.get("CreationDate"))
+                _mod, _mtz = _pdf_date_parse(_pm.get("ModDate"))
+                _url = _m.get("coa_url") or (_m.get("cfp") or {}).get("report_url") or ""
+                _link = (Paragraph(f'<link href="{esc(_url)}"><font color="#1155CC"><u>'
+                                   f'{esc(_reg or "COA")}</u></font></link>', cellc)
+                         if _url else Paragraph(esc(_reg or "—"), cellc))
+                _mrows.append([_link,
+                               Paragraph(esc(_m.get("lab") or "—"), cell),
+                               Paragraph(esc(_m.get("date_str") or "—"), cellc),
+                               Paragraph(esc(str(_m.get("raw") if _m.get("raw") not in (None, "")
+                                                 else _m.get("value"))), cellr),
+                               Paragraph(esc((_m.get("status") or "—").upper()), cellc),
+                               Paragraph(esc(_d.get("sha256_short") or "not preserved"), cellc),
+                               Paragraph(esc((_cre or "—") + ((" " + _ctz) if _ctz else "")), cellc),
+                               Paragraph(esc((_mod or "—") + ((" " + _mtz) if _mtz else "")), cellc),
+                               Paragraph(esc((_pm.get("Author") or "—")[:22]), cell),
+                               Paragraph(esc((_pm.get("Producer") or _pm.get("Creator") or "—")[:28]), cell),
+                               Paragraph(esc(str(_d.get("pdf_version") or "—")), cellc),
+                               Paragraph(esc(str(_d.get("incremental_updates")
+                                                 if _d.get("incremental_updates") is not None else "—")), cellc)])
+            story.append(tbl(["COA", "Laboratory", "Test date", "Value", "Status",
+                              "Doc SHA-256", "PDF created", "PDF modified", "PDF author",
+                              "PDF producer", "PDF ver", "Incr."],
+                             _mrows, [0.95*inch, 1.1*inch, 0.8*inch, 0.75*inch, 0.6*inch,
+                                      1.0*inch, 1.05*inch, 1.05*inch, 0.95*inch, 1.35*inch,
+                                      0.5*inch, 0.45*inch],
+                             hc=RED, band="#fbeae8",
+                             aligns=["C", "L", "C", "R", "C", "C", "C", "C", "L", "L", "C", "C"]))
+            _xrows = [[Paragraph(esc(r), cellc),
+                       Paragraph(esc((d.get("xmp") or {}).get("xmp_create_date") or "—"), cellc),
+                       Paragraph(esc((d.get("xmp") or {}).get("xmp_modify_date") or "—"), cellc),
+                       Paragraph(esc(((d.get("xmp") or {}).get("xmp_document_id") or "—")[:30]), cell),
+                       Paragraph(esc(((d.get("xmp") or {}).get("xmp_instance_id") or "—")[:30]), cell),
+                       Paragraph(esc(str(d.get("content_text_sha256") or "no text layer")[:18]), cellc),
+                       Paragraph(esc(d.get("acquired_at_local") or "—"), cellc)]
+                      for r, d in (_e["docs"] or {}).items() if d.get("available")]
+            if _xrows:
+                story.append(Paragraph("&nbsp;&nbsp;<b>XMP packet, content hash and acquisition</b> "
+                                       "(acquisition timestamps are CannaScope's own):", _catL))
+                story.append(tbl(["COA", "XMP created", "XMP modified", "XMP DocumentID",
+                                  "XMP InstanceID", "Content hash", "Acquired (local)"],
+                                 _xrows, [0.95*inch, 1.25*inch, 1.25*inch, 1.75*inch, 1.75*inch,
+                                          1.1*inch, 1.4*inch],
+                                 hc="#5b6b7a", band="#eef1f4",
+                                 aligns=["C", "C", "C", "L", "L", "C", "C"]))
+            _srows = []
+            for _r, _d in (_e["docs"] or {}).items():
+                if not _d.get("available"):
+                    continue
+                _h = _d.get("http") or {}
+                _sg = _d.get("signatures") or {}
+                _psm = _sg.get("post_signing_modification") or "—"
+                _srows.append([
+                    Paragraph(esc(_r), cellc),
+                    Paragraph(esc(str(_sg.get("signature_count", 0))), cellc),
+                    Paragraph(esc(_psm.replace("_", " ")), cell),
+                    Paragraph(esc((_sg.get("cryptographic_digest_check") or "—")[:46]), cell),
+                    Paragraph(esc(_h.get("http_last_modified") or "not captured"), cellc),
+                    Paragraph(esc((_h.get("http_etag") or "—")[:22]), cellc),
+                    Paragraph(esc(str(_h.get("http_status") or "—")), cellc)])
+            if _srows:
+                story.append(Paragraph(
+                    "&nbsp;&nbsp;<b>Signature coverage and source-server metadata.</b> "
+                    "“Post-signing modification” is DETERMINED from the signature's declared "
+                    "/ByteRange against the real file length — not inferred. <b>HTTP "
+                    "Last-Modified</b> and <b>ETag</b> are the source server's own statements about "
+                    "the stored file and are independent of the PDF's internal metadata; neither is "
+                    "a laboratory event. <b>Where these read \u201cnot captured\u201d, the source "
+                    "server did not supply them:</b> the CT eLicense document endpoint is a dynamic "
+                    "handler that streams each file with <i>Cache-Control: no-store</i> and chunked "
+                    "transfer, returning no Last-Modified, ETag or Content-Length. That is a "
+                    "property of the source, not a gap in extraction \u2014 so for this source the "
+                    "<b>SHA-256 of the preserved bytes is the only available version "
+                    "identifier</b>, which is why originals are preserved hash-addressed.", _catL))
+                story.append(tbl(["COA", "Sigs", "Post-signing modification",
+                                  "Cryptographic digest check", "HTTP Last-Modified",
+                                  "ETag", "HTTP"],
+                                 _srows, [0.95*inch, 0.45*inch, 1.85*inch, 2.5*inch,
+                                          1.85*inch, 1.15*inch, 0.5*inch],
+                                 hc="#5b6b7a", band="#eef1f4",
+                                 aligns=["C", "C", "L", "L", "C", "C", "C"]))
+                for _r, _d in (_e["docs"] or {}).items():
+                    _sg = _d.get("signatures") or {}
+                    if _sg.get("signature_count"):
+                        story.append(Paragraph(
+                            f"&nbsp;&nbsp;&nbsp;&nbsp;<b>{esc(_r)} signature basis:</b> "
+                            f"{esc(_sg.get('determination_basis') or '')}", _catL))
+            if _e.get("duplicate_doc_sets"):
+                for _grp in _e["duplicate_doc_sets"]:
+                    story.append(Paragraph(
+                        f"&nbsp;&nbsp;<b>Byte-identical document</b> filed under {len(_grp)} "
+                        f"registration numbers: {esc(', '.join(_grp))}. An identity observation only "
+                        "— one certificate may legitimately cover more than one registered SKU.",
+                        _catL))
+            if _e["events"]:
+                story.append(Paragraph(
+                    "&nbsp;&nbsp;<b>Chronology — four separate tracks.</b> LABORATORY events come "
+                    "from the COA text; REGISTRY from the brand registry; PDF METADATA are "
+                    "<b>file-level</b> timestamps that are <b>not</b> laboratory events; ACQUISITION "
+                    "is when CannaScope obtained the document.", _catL))
+                for _ev in _e["events"][:18]:
+                    story.append(Paragraph(
+                        f"&nbsp;&nbsp;&nbsp;&nbsp;<b>{esc(_ev['when'])}</b> &nbsp; "
+                        f"[{esc(_ev.get('track', ''))}] &nbsp; {esc(_ev['kind'])} &nbsp; "
+                        f"{esc(_ev['detail'])}", _catL))
+            if _e.get("signals"):
+                story.append(Paragraph("&nbsp;&nbsp;<b>Metadata review signals</b> — each with its "
+                                       "evidence, confidence and innocent explanations. <b>None is "
+                                       "evidence of wrongdoing.</b>", _catL))
+                for _sg in _e["signals"][:8]:
+                    story.append(Paragraph(
+                        f"&nbsp;&nbsp;&nbsp;&nbsp;• <b>{esc(_sg['signal'])}</b> "
+                        f"[{esc(_sg['confidence'])}]<br/>"
+                        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>Evidence:</i> {esc(_sg['evidence'])}<br/>"
+                        f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<i>Could also be:</i> "
+                        f"{esc(_sg['alternative_explanations'])}", _catL))
+            if _e["unexplained"]:
+                story.append(Paragraph(
+                    "&nbsp;&nbsp;<b>Unexplained / unverified:</b> "
+                    + esc("; ".join(_e["unexplained"][:5]))
+                    + ". <b>Warrants manual review</b> against the live COAs.", _catL))
+            else:
+                story.append(Paragraph("&nbsp;&nbsp;<b>Unexplained / unverified:</b> nothing beyond "
+                                       "the change described above.", _catL))
+    story.append(Paragraph(
+        "<b>Preservation and limitations.</b> Original PDF bytes are preserved in the local COA cache "
+        "and are never overwritten by an amended certificate; each comparison records the retrieval "
+        "timestamp and source URL. <b>Where a historical document version was never captured, this "
+        "report says so rather than reconstructing it</b> — the source portal does not publish "
+        "document version history, so an earlier version that was never downloaded is permanently "
+        "unavailable. Two documents describing the same product are never assumed to describe the "
+        "same physical sample.", _catL))
+
+    # ---------------- LABORATORY REPORTING PRECISION COMPARISON (V18.4) ----------------
+    _lp = ctx.get("lab_precision") or {}
+    if _lp:
+        story.append(PageBreak())
+        story.append(H("Laboratory Reporting Precision Comparison", color=NAVY))
+        intro_box(
+            "Different laboratories report microbial counts at different resolutions. That is "
+            "<b>method resolution, not behaviour</b> — but it changes how any rounding, digit-frequency "
+            "or near-limit statistic must be read, so the laboratories are compared directly here and "
+            "are <b>never pooled</b> for a precision figure. <b>Non-detects are analysed separately</b> "
+            "from measurements: a result printed as “&lt;100 CFU/g” is an upper bound, not a "
+            "measurement of 100, and is never counted as one. <b>Nothing in this section is an "
+            "allegation</b> — no finding here implies error or misconduct by any laboratory.",
+            color="#1F3B73")
+        for _k, _blk in _lp.items():
+            _labs = _blk["labs"]
+            if not _labs:
+                continue
+            subhead(f"{_blk['display']} — reporting behaviour by laboratory "
+                    f"(CT action limit {_blk['limit']:,.0f} {_blk['unit']})", color=NAVY)
+            _rows = [[Paragraph(f"<b>{esc(l)}</b>", cell),
+                      Paragraph(f"{d['n_records']:,}", cellr),
+                      Paragraph(f"{d['n_nondetect']:,}<br/><font size=7>({d['pct_nondetect']:.1f}%)</font>", cellr),
+                      Paragraph(f"{d['n_measurements']:,}", cellr),
+                      Paragraph(("—" if d["pct_x100"] is None else f"{d['pct_x100']:.1f}%"), cellr),
+                      Paragraph(("—" if d["pct_x50"] is None else f"{d['pct_x50']:.1f}%"), cellr),
+                      Paragraph(("—" if d["pct_high_exact_1000"] is None
+                                 else f"{d['pct_high_exact_1000']:.1f}%<br/><font size=7>(n={d['n_high']:,})</font>"), cellr),
+                      Paragraph(f"{d['lod_distinct_strings']}", cellr),
+                      Paragraph(f"{d['near_band_n']:,}", cellr)]
+                     for l, d in sorted(_labs.items(), key=lambda kv: -kv[1]["n_records"])]
+            story.append(tbl(["Laboratory", "Results", "Non-detects", "Measurements",
+                              "% on 100 grid", "% on 50 grid", "≥10k exact ×1,000",
+                              "Distinct LOD strings", "Near-limit (95–100%)"],
+                             _rows, [1.95*inch, 0.8*inch, 1.0*inch, 1.05*inch, 1.0*inch, 0.9*inch,
+                                     1.35*inch, 1.0*inch, 1.25*inch],
+                             hc=NAVY, band="#e8eef8",
+                             aligns=["L", "R", "R", "R", "R", "R", "R", "R", "R"]))
+            story.append(Paragraph(
+                "<b>How to read this.</b> “% on 100 grid” and “% on 50 grid” are the share of genuine "
+                "measurements that are exact multiples of 100 and of 50 — a finer grid means finer "
+                "resolution. “≥10k exact ×1,000” is the share of measurements at or above 10,000 CFU/g "
+                "that are exact multiples of 1,000; where that approaches 100%, the laboratory's "
+                "resolution at that magnitude <b>is</b> 1,000 CFU/g, so a “round-number clustering” test "
+                "in that range measures resolution rather than behaviour. “Distinct LOD strings” counts "
+                "the different detection-limit texts the laboratory printed; a single dominant value "
+                "indicates a fixed reporting limit, while many values indicate dilution-dependent "
+                "calculated limits.", _catL))
+            for l, d in sorted(_labs.items(), key=lambda kv: -kv[1]["n_records"]):
+                _m = d.get("method") or {}
+                _tv = ", ".join(f"{v:,.0f} (×{c})" for v, c in d["top_values"][:6]) or "—"
+                _lt = ", ".join(f"{esc(r or '(blank)')} (×{c})" for r, c in d["lod_top"][:5]) or "—"
+                story.append(Paragraph(
+                    f"<b>{esc(l)}</b> — most frequent exact measured values: {_tv}. "
+                    f"Distinct measured values: {d['distinct_values']:,} of {d['n_measurements']:,}. "
+                    f"Detection-limit texts printed: {_lt}"
+                    + (f"; median limit {d['lod_median']:,.0f} {_blk['unit']}" if d.get("lod_median") else "")
+                    + (f", single-limit dominance {d['lod_dominance']:.1f}%" if d.get("lod_dominance") else "")
+                    + ". "
+                    + (f"<b>Methods printed on its COAs</b> (sampled {_m.get('sampled_coas','?')} COAs): "
+                       f"{esc(_m.get('methods_printed',''))}. {esc(_m.get('reporting_note',''))}"
+                       if _m else ""), _catL))
+                if d["examples"]:
+                    _ex = " &nbsp;·&nbsp; ".join(
+                        f'<link href="{esc(e["url"])}"><font color="#1155CC"><u>{esc(e["reg"] or "COA")}</u></font></link>'
+                        f' {esc(e["product"])[:40]} = {e["value"]:,.0f}'
+                        for e in d["examples"][:3])
+                    story.append(Paragraph(f"&nbsp;&nbsp;<i>Example source COAs:</i> {_ex}", _catL))
+        sowhat("Laboratories are compared, never pooled. Reporting resolution differs by laboratory and "
+               "by concentration, so a rounding or digit-frequency statistic is only meaningful against "
+               "the reporting laboratory's own grid. Where a laboratory's resolution at a given "
+               "magnitude already equals the grid a test looks for, this report SUPPRESSES that test "
+               "rather than scoring it — the suppression is stated inline in the screen below. "
+               "Detection limits are upper bounds and are never treated as measurements.")
+        story.append(Paragraph(
+            "<b>Limitations.</b> These figures describe what the COAs in this window PRINT, not each "
+            "laboratory's full validated method set; method text was read from a sample of cached COAs "
+            "(sample sizes above). Image-only COAs are OCR-extracted, so a laboratory whose COAs are "
+            "predominantly scanned carries lower extraction confidence. Results are not adjusted for "
+            "differences in product mix, matrix, dilution, sample age or submission volume between "
+            "laboratories, and no causal or comparative quality claim is made.", _catL))
+
     # ---------------- CONVENIENT LAB RESULT GROUPINGS (public summary) ----------------
     _conv = ctx.get("convenience") or {}
 
@@ -6771,12 +8286,25 @@ def build_pdf(out_path, report_no, ctx):
                  f"<b>{g['near']}</b> {esc(g['analyte'])} result(s) in the 95&#8211;100%-of-limit band, "
                  f"versus <b>{ex:.1f}</b> expected from statewide patterns (observed/expected "
                  f"{_cg_ratio_fmt(g['ratio'])}, p={_cg_pfmt(g['pval'])}, z={g['z']:.1f})."]
+        if g.get("round_cluster_note"):
+            parts.append(f" <b>Round-number clustering test {esc(g['round_cluster_note'])}.</b> It "
+                         "contributes nothing to the Convenience Score for this grouping.")
         if g["cliff"]:
             parts.append(" No result exceeded the limit despite the repeated near-limit clustering "
                          "(a <b>possible threshold / cliff effect</b>).")
-        parts.append(" This does not prove misconduct, but the clustering is <b>statistically unusual and "
-                     "warrants review</b> (possible retest, remediation, sampling, rounding, reporting, or "
-                     "selection effect).")
+        # V18 FIX: the narrative must agree with the test actually computed. The report defines
+        # significance as p < 0.05 elsewhere, so a grouping with p >= 0.05 must NOT be described as
+        # "statistically unusual" -- it is a review lead only.
+        _pv = g.get("pval")
+        if _pv is not None and _pv < 0.05:
+            parts.append(" This does not prove misconduct, but the clustering is <b>statistically unusual "
+                         "(p&lt;0.05) and warrants review</b> (possible retest, remediation, sampling, "
+                         "rounding, reporting, or selection effect).")
+        else:
+            parts.append(f" This clustering is <b>NOT statistically significant</b> at the conventional "
+                         f"p&lt;0.05 level (p={_cg_pfmt(_pv)}); it is listed as a <b>review lead only</b> and "
+                         "is <b>not</b> evidence of an unusual pattern (possible retest, remediation, "
+                         "sampling, rounding, reporting, or selection effect).")
         return "".join(parts)
 
     def _cg_hist_drawing(stat, width=470, height=158):
@@ -6843,6 +8371,10 @@ def build_pdf(out_path, report_no, ctx):
         # Direct Paragraph (not H(), which title-cases "by"/"and") so the section name reads exactly.
         story.append(Paragraph("Convenient Lab Result Groupings by Producer and Lab",
                                ParagraphStyle("cghx", parent=H1, textColor=colors.HexColor("#8a4b16"))))
+        sowhat("This flags producer-and-lab combinations whose results cluster just under a pass/fail line "
+               "more often than chance predicts. It is a <b>statistical review signal, not proof of "
+               "manipulation</b> — clustering can come from legitimate retests, rounding, or sampling. It does "
+               "NOT show that anyone gamed a test; it only points a human to look closer.")
         intro_box(
             "<b>This is a statistical review signal, NOT an accusation of fraud.</b> It screens for "
             "<b>boundary clustering</b> — quantitative results that pile up just BELOW a pass/fail threshold "
@@ -7097,6 +8629,7 @@ def build_pdf(out_path, report_no, ctx):
     else:
         story.append(Paragraph("None — every published value was re-verified in its own linked COA this run.", cellc))
 
+    story.append(_SectionMark("standards"))
     # ---- Applicable CT standards by test date (item 10 reference) ----
     subhead("Applicable CT Standards by Test Date (reference)", color=NAVY)
     story.append(Paragraph(
@@ -7309,9 +8842,11 @@ def build_pdf(out_path, report_no, ctx):
             story.append(Paragraph(f"<b>{len(ctx['legal_unreachable'])}</b> live source URL(s) were unreachable "
                                    "this run and are queued for re-attempt next run (logged in the Self-Audit).", note_st))
 
+    story.append(_SectionMark("conflicts"))
     # ---------------- CONFLICTING COA RESULTS (consistent findings-section placement) ----------------
     emit_conflicts(_conflicts)
 
+    story.append(_SectionMark("ombudsman"))
     # ---------------- CT CANNABIS OMBUDSMAN — MEDICAL PATIENT SAFETY (V9 add-on) ----------------
     from reportlab.platypus import HRFlowable
     omb = ctx.get("ombudsman", [])
@@ -7320,13 +8855,27 @@ def build_pdf(out_path, report_no, ctx):
     story.append(Paragraph("CT CANNABIS OMBUDSMAN — MEDICAL PATIENT SAFETY REVIEW", H1))
     story.append(Paragraph("PRODUCTS CLOSEST TO A CONTAMINANT LIMIT",
                            ParagraphStyle("ombsub", parent=H1, fontSize=15, leading=19, textColor=PURPLE)))
-    story.append(Paragraph("For the Office of the Cannabis Ombudsman. <b>These products PASSED testing and are "
-                           "not unsafe</b> — they simply came closest to a Connecticut action limit on one or "
-                           "more contaminants. This is "
-                           "patient-safety information for review and advisory purposes — <b>not a finding that "
-                           "any product failed or is unsafe</b>, and not medical advice. The testing/sample date "
-                           "is shown on every row because the applicable Connecticut standard can depend on "
-                           "when the product was tested.", CTX))
+    # V18.8: the two groups are kept strictly apart, and no categorical safety claim is made.
+    _omb_under = [r for r in omb if not r.get("over_limit")]
+    _omb_over = [r for r in omb if r.get("over_limit")]
+    story.append(Paragraph(
+        "For the Office of the Cannabis Ombudsman. These are the products whose measured "
+        "contaminant values sat closest to a Connecticut action limit. <b>The list is split:</b> "
+        "products that stayed UNDER every applicable limit are shown first; products measured "
+        "<b>AT OR OVER</b> a limit are listed separately below and are <b>failures, not "
+        "near-misses</b>. This is patient-safety information for review and advisory purposes, and "
+        "it is <b>not medical advice</b>. CannaScope makes <b>no categorical safety claim</b> about "
+        "any product: staying under an action limit is not a finding of safety, and this report "
+        "does not establish what reached consumers. The testing/sample date is shown on every row "
+        "because the applicable Connecticut standard can depend on when the product was tested.",
+        CTX))
+    if _omb_over:
+        story.append(Paragraph(
+            f"<b><font color='#C0392B'>{len(_omb_over)} product(s) in this ranking measured AT OR "
+            f"OVER a Connecticut action limit.</font></b> They are NOT near-misses and are NOT "
+            f"described as passing. They are listed under their own heading after the table below, "
+            f"and they also appear in the contaminant finding sections of this report.", CTX))
+    omb = _omb_under
     if omb:
         rows = []
         for i, r in enumerate(omb[:MAX_TABLE_ROWS], 1):
@@ -7348,11 +8897,46 @@ def build_pdf(out_path, report_no, ctx):
     else:
         story.append(Paragraph("No products came within the configured margin of a contaminant limit in "
                                "the data reviewed.", cellc))
+    # ---- V18.8: products measured AT OR OVER a limit, kept strictly out of the passing table ----
+    if _omb_over:
+        story.append(Spacer(1, 6))
+        story.append(Paragraph("MEASURED AT OR OVER A CONNECTICUT ACTION LIMIT — NOT NEAR-MISSES",
+                               ParagraphStyle("ombover", parent=H1, fontSize=14, leading=18,
+                                              textColor=RED)))
+        story.append(Paragraph(
+            "These products appeared in the closeness ranking because their measured value reached "
+            "or exceeded a Connecticut action limit. <b>They are reported here as EXCEEDANCES, not "
+            "as products that came close and passed</b>, and they also appear in this report's "
+            "contaminant finding sections. An exceedance on a COA is a laboratory result: it does "
+            "<b>not</b> by itself establish that the product was released, sold, or reached a "
+            "consumer, and it does not establish whether remediation, a retest or a regulatory "
+            "disposition followed. Verify each against its linked COA.", CTX))
+        _orows = []
+        for i, r in enumerate(_omb_over[:MAX_TABLE_ROWS], 1):
+            p, d = r["p"], r["d"]; unit = d.get("unit", "")
+            _hr = r.get("headroom")
+            _orows.append([
+                Paragraph(f'<b>{i}</b>', cellc),
+                Paragraph(esc(tcase(p.product_name)), cell), Paragraph(pr(p), cell), td(p),
+                Paragraph(esc(f'{r["cls"]} — {d.get("name", "")}'), cell),
+                Paragraph(esc(f'{clean_value(d.get("value"), unit)} / '
+                              f'{clean_value(d.get("ct_limit"), unit)}'), cellc),
+                Paragraph(f'<font color="#C0392B"><b>{r["ct_pct"]:.1f}%</b></font>', cellc),
+                Paragraph(esc(clean_value(_hr, unit) if _hr is not None else "—"), cellc),
+                Paragraph(coa(p) if p.report_url else "COA not provided", coacell)])
+        story.append(tbl(["#", "Product", "Producer", "Tested", "Contaminant (class — analyte)",
+                          "Result / CT Limit", "% Of Limit", "Headroom", "COA"], _orows,
+                         [0.35*inch, 2.1*inch, 1.6*inch, 0.95*inch, 2.0*inch, 1.6*inch,
+                          0.85*inch, 1.0*inch, 1.25*inch], hc=RED, band="#fbeae8",
+                         aligns=["C", "L", "L", "C", "L", "C", "C", "C", "C"]))
+        overflow_note(len(_omb_over), "ombudsman_closeness.csv")
     story.append(Spacer(1, 3))
     story.append(Paragraph("This section is patient-safety information for the Office of the Cannabis "
                            "Ombudsman and is not medical advice or a substitute for a provider's or "
-                           "pharmacist's judgment. Exact measured values and limits are shown; products "
-                           "listed here PASSED testing.", note_st))
+                           "pharmacist's judgment. Exact measured values and limits are shown. Products "
+                           "in the first table stayed UNDER every applicable action limit on the "
+                           "analytes CannaScope could extract; that is not a finding of safety, and any "
+                           "product measured at or over a limit is listed separately above.", note_st))
 
     # ---- Mold / Yeast (TYM) Standard Review — lab- & date-aware (V15 patient-safety) ----
     tymf = ctx.get("tym_findings") or []
@@ -7436,6 +9020,7 @@ def build_pdf(out_path, report_no, ctx):
     # internal stats, but nothing is rendered here.)
 
     # ---------------- NO SIGNIFICANT FINDINGS ----------------
+    story.append(_SectionMark("nosig"))
     story.append(H("No Significant Findings & Coverage Notes"))
     story.append(Paragraph("Categories with no published finding this run, each labeled HONESTLY by how many "
                            "COAs actually reported it. A category that was <b>not reported on these COAs</b> "
@@ -7456,6 +9041,7 @@ def build_pdf(out_path, report_no, ctx):
                      [1.85*inch, 2.2*inch, 1.35*inch, 4.5*inch],
                      aligns=["L", "L", "C", "L"]))
 
+    story.append(_SectionMark("appendix"))
     # ================= APPENDIX — TECHNICAL VALIDATION & DIAGNOSTICS (LAST) =================
     story.append(PageBreak())
     story.append(Paragraph("APPENDIX", ParagraphStyle("appx", parent=H1, fontSize=13, textColor=colors.HexColor("#6b7682"),
@@ -7622,6 +9208,9 @@ def build_pdf(out_path, report_no, ctx):
                     if k == "tymc" and v5.is_quantified(e) and not e.get("_below_detect")]
         _ss = statistical_screens(_ym_vals)
         story.append(Paragraph("Statistical Review — additional screens (Yeast &amp; Mold)", miniH))
+        sowhat("These extra screens check whether results bunch on round numbers or repeat suspiciously. A flag "
+               "here is a lead to look closer; with a small sample it proves nothing, and a clean result is not "
+               "a guarantee of anything.")
         if _ss.get("low_sample"):
             story.append(Paragraph(f"Only {_ss.get('n',0)} trustworthy Yeast &amp; Mold values — below the "
                                    f"{CG_MIN_GROUP_SAMPLE}-sample minimum; screens not scored (no conclusion).", CTX))
@@ -7643,6 +9232,9 @@ def build_pdf(out_path, report_no, ctx):
     # ---- Convenient Lab Result Groupings — full statistical detail + methodology ----
     if _conv:
         story.append(Paragraph("Convenient Lab Result Groupings — Statistical Detail", miniH))
+        sowhat("This is the math behind the grouping screen. A small p-value means the clustering would be "
+               "unlikely by chance alone — it still does <b>NOT</b> establish intent or wrongdoing, only that "
+               "the pattern is worth a human's review.")
         story.append(Paragraph(
             "<b>Method.</b> For each analyte, every trustworthy quantitative result is expressed as a percent "
             "of its limit and placed in a band (0–50, 50–75, 75–90, 90–95, 95–99, 99–100% of limit, or over "
@@ -7791,6 +9383,9 @@ def build_pdf(out_path, report_no, ctx):
     _doc_src = ("the <b>cached copy</b> of each linked COA (no live fetch this run)" if _replay
                 else "each value's linked COA document (live-fetched this run)")
     story.append(Paragraph("Three verification scopes (different things, different denominators — not contradictory)", miniH))
+    sowhat("These three percentages measure DIFFERENT things (live re-reads, source-binding, and triple-checks) "
+           "over different totals, so they are not expected to match each other. A lower number is a coverage "
+           "limit of this run, <b>not</b> a failed finding.")
     story.append(Paragraph(
         f"&#8226; <b>Live verification coverage &mdash; {_vc.get('products_live_verified_this_run', 0):,} of "
         f"{_vc.get('products_reviewed', 0):,} reviewed ({_vc.get('validation_coverage_pct', 0.0)}%)</b> "
@@ -7811,6 +9406,9 @@ def build_pdf(out_path, report_no, ctx):
         + (" — and on this cache-replay run the last two ran against the cached COA copies, not live." if _replay
            else ".") + "</i>", CTX))
     story.append(Paragraph("COA Source-Binding Audit", miniH))
+    sowhat("Every published value was matched back to the exact COA its link points to, so the numbers we show "
+           "are traceable to a real document. It does <b>NOT</b> independently re-test the product — it confirms "
+           "the value came from that product's own COA.")
     story.append(Paragraph(
         "Every published flagged value was re-opened and re-verified this run in its OWN linked Certificate of "
         "Analysis (the exact document the row's COA link points to — "
@@ -7834,6 +9432,9 @@ def build_pdf(out_path, report_no, ctx):
     n_pub = n_full + n_part
     if n_pub:
         story.append(Paragraph("Per-Row Triple-Check (six-field verification)", miniH))
+        sowhat("Each published row was checked on six fields against its own COA. “Unconfirmed” usually means a "
+               "scanned / OCR-only COA, <b>not</b> that the COA is wrong — this is an audit trail, not an "
+               "auto-fail.")
         story.append(Paragraph(
             "Beyond confirming each value, every published row is re-checked against its OWN linked COA on six "
             "fields — measured value, product identity, testing date, laboratory, unit, and analyte name. A row "
@@ -8186,7 +9787,14 @@ def build_pdf(out_path, report_no, ctx):
         "flagged_total": "Total rows that crossed a flag threshold before publication filtering.",
         "flagged_published": "Flagged rows actually published as findings (after all trust filters).",
         "coa_verification_queue": "Flagged rows that could not be confirmed against the live COA — excluded from findings.",
-        "high_thc_noninfused_flower": "Non-infused flower over the high-THC review line (label-accuracy review, not a contaminant).",
+        "high_thc_noninfused_flower": "Non-infused flower above the 35% adult-use cap whose registration does NOT restrict it to medical patients (dual-market / Legacy / absent) -- a REGISTRATION-CONSISTENCY review lead, since the medical-only registration is supposed to track the cap (DCP Notice 2025-10-09). Not a contaminant and not proof of an unlawful sale.",
+        "market_status_dual_confirmed": "Analyzed products registered for BOTH markets (adult-use caps apply to adult-use sale).",
+        "market_status_medical_only": "Analyzed products registered Medical Marijuana Only -- adult-use caps do not apply to sales to qualifying patients/caregivers.",
+        "market_status_historical_only": "Analyzed products whose registry designation is \"Legacy\" -- historical status only; market designation not independently confirmed.",
+        "market_status_unknown": "Analyzed products with no recognized market designation. Market designation not independently confirmed; NO adult-use compliance conclusion is drawn. A non-zero value here on a recent window indicates a registry-ingestion problem, not an adult-use product.",
+        "medical_only_flower_above_cap": "Flower above the 35% adult-use cap that IS registered with DCP as Medical Marijuana Only -- i.e. restricted to qualifying patients exactly as the potency rule requires. LAWFUL and consistent; reported for transparency, never as a violation (DCP Notices 2025-10-09 and 2026-09-29).",
+        "high_thc_flower_type_conflict_held": "Flower over the review line whose official DOSAGE-FORM says ordinary flower but whose product name says infused/concentrate/vape -- HELD for product-type review, never analyzed as ordinary flower.",
+        "high_thc_flower_gt35_total_accounted": "Reconciliation total: every >35% (and <=45%) flower-classified row = eligible review + market-exempt + type-conflict-held. Must equal the sum of those three.",
         "implausible_flower_potency_excluded": "Flower potency too high to be plausible — excluded as a likely parse/label error.",
         "potency_parser_conflicts": "Laboratory Data Consistency Flags — a COA's own cannabinoid numbers are internally inconsistent (data-integrity alert, not a parser error); held OUT of findings, routed to review.",
         "thc_over_total_cannabinoids_conflicts": "Rows where Total THC > Total Cannabinoids (impossible) — held for COA re-read, not published.",
@@ -8244,6 +9852,21 @@ def build_pdf(out_path, report_no, ctx):
     story.append(tbl(["Metric", "Value", "What it means"], rows,
                      [2.7*inch, 2.5*inch, 4.6*inch], big=False, aligns=["L", "L", "L"]))
 
+    story.append(_SectionMark("software"))
+    # V17.6 §8 — large, visually distinct CLOSING header separating software/self-audit data from product
+    # findings, so no reader mistakes the program checking its own work for a result about a product.
+    story.append(PageBreak())
+    story.append(Paragraph("Software &amp; Self-Audit Data — Separate From Product Findings",
+                           ParagraphStyle("swsep", parent=H1, fontSize=18, leading=23, alignment=1,
+                                          textColor=colors.HexColor("#4b5563"),
+                                          backColor=colors.HexColor("#eef0f2"), borderColor=colors.HexColor("#c2ccd6"),
+                                          borderWidth=1, borderPadding=10, spaceBefore=8, spaceAfter=10)))
+    story.append(Paragraph(
+        "Everything in this final section is data the program generated about <b>ITSELF</b> — its self-audit, "
+        "self-enhancement notes, validation counters, and diagnostics. It is <b>NOT a finding about any "
+        "cannabis product, producer, or lab.</b> We separate it so no reader mistakes the software checking "
+        "its own work for a result about a product.",
+        ParagraphStyle("swsepx", parent=CTX, alignment=1, fontSize=11, leading=15, spaceAfter=8)))
     # ---- Software Self-Enhancement & Self-Audit (Part B item 9) + persistent log (item 10) ----
     story.append(Paragraph("Software Self-Enhancement &amp; Self-Audit",
                            ParagraphStyle("selfaudit", parent=H1, textColor=colors.HexColor("#6b7682"))))
@@ -8337,6 +9960,152 @@ def build_pdf(out_path, report_no, ctx):
             out.append(fl)
         return out
 
+    # ==================== V17.6 NEW FRONT SECTIONS (built here; POSITIONED by SECTION_ORDER) ====================
+    # Reference / plain-language only — they consume the Stage-1 cross-state layer and this run's already-
+    # computed numbers. They change NO value; they are placed into the report by the reorder below.
+    _csL = ParagraphStyle("csL", parent=CTX, alignment=0, fontSize=10.5, leading=14)
+    _swS = ParagraphStyle("swS", parent=CTX, alignment=0, fontSize=10, leading=13.5,
+                          textColor=colors.HexColor("#555"))
+
+    def _so_what(text):
+        story.append(Paragraph(f"<b>{SO_WHAT_LABEL}</b> {text}", _swS))
+
+    # ---- §4.3 How to read this report ----
+    story.append(_SectionMark("howtoread"))
+    story.append(H("How to read this report"))
+    intro_box("<b>What a flag IS:</b> a <b>lead to verify</b> against the product’s own live Certificate of "
+              "Analysis (COA) — a place to look, not a verdict. <b>What a flag is NOT:</b> not a conclusion, "
+              "not proof a product is dangerous, and not an allegation that anyone broke the law. A looser "
+              "Connecticut limit does not make a product “safe” — it means Connecticut permits more before a "
+              "result is flagged. Every number here comes from a product’s own linked COA; coverage gaps are "
+              "stated openly as report limitations, never as findings.")
+    story.append(Paragraph("A few terms, in plain language:", _csL))
+    _gl_rows = [[Paragraph("<b>" + esc(t) + "</b>", cell), Paragraph(esc(d), cell)] for t, d in PLAIN_GLOSSARY]
+    story.append(tbl(["Term", "What it means"], _gl_rows, [1.7*inch, 7.2*inch], big=False, aligns=["L", "L"]))
+
+    # ---- §4.4 / §7 What we looked at, and how a product ends up here (funnel, this run’s real numbers) ----
+    story.append(_SectionMark("whatwelooked"))
+    story.append(H("What we looked at, and how a product ends up in this report"))
+    _A = ctx.get("acct")
+    _au = ctx.get("cov_audit") or {}
+
+    def _gf(o, *names, default=0):
+        for n in names:
+            v = getattr(o, n, None) if o is not None else None
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return v
+        return default
+    _win = _gf(_A, "window_total") or _au.get("products_in_window") or ctx.get("n_reviewed", 0)
+    _live = _gf(_A, "live_verified_total", "freshly_live_verified", default=None)
+    _broken = _gf(_A, "unreadable_or_broken") or _au.get("missing_or_broken_coa", 0)
+    _pub = ctx.get("n_pub", 0)
+    _red, _org, _yel = ctx.get("n_red", 0), ctx.get("n_org", 0), ctx.get("n_yel", 0)
+    _live_txt = (f" Of those, <b>{_live:,}</b> were re-verified against their live source COA this run."
+                 if isinstance(_live, (int, float)) and _live else "")
+    intro_box(f"<b>What we accessed.</b> We started with every cannabis product in Connecticut’s official "
+              f"state testing registry for this window — all <b>{_win:,}</b>. For each, we pulled its lab "
+              f"report (COA) directly from the state’s records.{_live_txt}"
+              + (f" <b>{_broken:,}</b> could not be opened or parsed and were excluded." if _broken else ""))
+    intro_box(f"<b>How a product gets flagged.</b> The program applies set standards — the Connecticut legal "
+              f"limit that applied in the COA’s test year, PLUS CannaScope’s stricter internal watch lines — "
+              f"and flags only results that cross a line. Of the <b>{_win:,}</b> products checked, most pass "
+              f"and are not listed; <b>{_pub:,}</b> produced a finding (Do-Not-Consume {_red:,} · High "
+              f"{_org:,} · Moderate {_yel:,}). From there, every flag is a lead a human verifies.")
+    intro_box("<b>Why some files were excluded.</b> A broken or missing COA link, an unreadable document, or "
+              "a record held for manual review. <b>Excluded does NOT mean clean, and excluded does NOT mean "
+              "guilty</b> — it means we could not confirm it this run.")
+    intro_box("<b>What a flag means.</b> A flag is a lead to verify against the live COA — not a verdict, not "
+              "“dangerous,” and not an allegation of wrongdoing.")
+
+    # ---- §4.6 / §6 How Connecticut compares to every state (LEADS the findings) ----
+    story.append(_SectionMark("compare"))
+    story.append(H("How Connecticut compares to every state"))
+    intro_box("Connecticut sets its own legal limit for each contaminant. To judge whether those limits are "
+              "strict or loose, here is how other states with legal cannabis compare — category by category. "
+              "A looser Connecticut limit does not make a product safe; it means Connecticut permits more "
+              "before a result is flagged. " + esc(CROSS_STATE_CONF_LEGEND))
+
+    def _fmt_lim(v):
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return "no numeric limit"
+        return f"{v:,.0f}" if v >= 1 else f"{v}"
+
+    def _cmp_numeric(block, cat):
+        subhead(block["headline"], color=NAVY)
+        srt = sorted(block["states"].items(),
+                     key=lambda kv: (not isinstance(kv[1]["v"], (int, float)),
+                                     kv[1]["v"] if isinstance(kv[1]["v"], (int, float)) else 0))
+        rows = [[Paragraph(esc(st), cellc),
+                 Paragraph(_fmt_lim(c["v"]) + " " + c["conf"], cellc),
+                 Paragraph(esc(c.get("note", "")), cell)] for st, c in srt]
+        story.append(tbl(["State", "Limit (" + esc(block["unit"]) + ")", "Note"], rows,
+                         [0.9*inch, 2.3*inch, 5.7*inch], big=False, aligns=["C", "C", "L"]))
+        s = crossstate_numeric_stats(cat)
+        line = (f"<b>Ranking (reference set):</b> {s['n_numeric']} states have a numeric limit "
+                f"(min {s['min']:,.0f}, max {s['max']:,.0f}, median {s['median']:,.0f}, mean {s['mean']:,.0f} "
+                f"{esc(block['unit'])}). Connecticut’s {s['ct_value']:,.0f} is more permissive than "
+                f"{s['ct_more_permissive_than']} of them"
+                + (f", tied with {s['ct_tied_with']}," if s['ct_tied_with'] else "")
+                + f" and stricter than {s['ct_stricter_than']} — about the "
+                f"{s['ct_permissiveness_percentile']:.0f}th percentile by permissiveness. "
+                f"{s['n_no_numeric_limit']} state(s) have no numeric limit (detection model / report-only / "
+                f"unverified) and are EXCLUDED from these statistics — never averaged against a number.")
+        story.append(Paragraph(line, _csL))
+
+    _cmp_numeric(CROSS_STATE_YM, "yeast_mold")
+    _so_what("A higher Connecticut yeast &amp; mold limit means more fungal growth is allowed before a result "
+             "is flagged here. It does NOT prove any product is unsafe — only that stricter states would have "
+             "flagged readings Connecticut permits.")
+    _cmp_numeric(CROSS_STATE_AEROBIC, "aerobic")
+    _so_what("Connecticut’s total aerobic limit matches the common standard, so this category is not an "
+             "outlier either way.")
+
+    subhead(CROSS_STATE_PATHOGENS["headline"], color=NAVY)
+    story.append(Paragraph(esc(CROSS_STATE_PATHOGENS["salmonella_stec"]), _csL))
+    story.append(Paragraph("Aspergillus (4 species) tested in: <b>"
+                           + ", ".join(CROSS_STATE_PATHOGENS["aspergillus_tested"]) + "</b>. NOT tested in: <b>"
+                           + ", ".join(CROSS_STATE_PATHOGENS["aspergillus_not_tested"]) + "</b>.", _csL))
+    _so_what("This is the one category where Connecticut is STRICTER than its neighbors: CT requires Aspergillus "
+             "be not detected, while Massachusetts and Rhode Island do not test for it at all — so there it "
+             "would not even be checked.")
+
+    subhead(CROSS_STATE_METALS["headline"], color=NAVY)
+    story.append(Paragraph(esc(CROSS_STATE_METALS["ct_per_coa_note"]), _csL))
+
+    def _metal_cell(el, st):
+        c = CROSS_STATE_METALS["elements"][el].get(st)
+        if not c:
+            return "—"
+        if isinstance(c["v"], (int, float)) and not isinstance(c["v"], bool):
+            return _fmt_lim(c["v"]) + " " + c["conf"]
+        return "not tested" if c.get("model") == "not_tested" else "per-COA"
+    _mrows = [[Paragraph(el.title(), cellc), Paragraph(_metal_cell(el, "MA"), cellc),
+               Paragraph(_metal_cell(el, "RI"), cellc), Paragraph(_metal_cell(el, "CT"), cellc)]
+              for el in ("arsenic", "cadmium", "lead", "mercury", "chromium")]
+    story.append(tbl(["Metal (µg/kg, inhaled)", "Massachusetts", "Rhode Island", "Connecticut"], _mrows,
+                     [1.9*inch, 1.85*inch, 1.85*inch, 1.85*inch], big=False, aligns=["L", "C", "C", "C"]))
+    _so_what("Connecticut tests five metals including chromium; Massachusetts and Rhode Island test only the "
+             "big four and do NOT test chromium, so there is no chromium pass/fail to compare there. "
+             "Connecticut’s per-metal limits are read from each COA, so they are not a single number here.")
+
+    _cmp_numeric(CROSS_STATE_MYCOTOXIN, "mycotoxins")
+    _so_what("Connecticut’s mycotoxin caps match Massachusetts; Rhode Island’s numeric limit could not be "
+             "verified and is flagged, not guessed.")
+    _cmp_numeric(CROSS_STATE_THC, "thc_potency")
+    _so_what("THC is not a contaminant. Connecticut caps flower potency where most states do not — a stricter "
+             "labeling stance, unrelated to contamination safety.")
+
+    subhead("Important caveats (so this comparison is defensible)", color=NAVY)
+    for _c in CROSS_STATE_CAVEATS:
+        story.append(Paragraph("&#8226; " + esc(_c), _csL))
+
+    # ==================== V17.6 — reorder to the spec §4 order ====================
+    # _assemble_sections is fail-loud: it raises if SECTION_ORDER names a section that doesn't exist OR if a
+    # section that DOES exist is omitted (which would drop content) — so the reorder can never lose a section.
+    SECTION_ORDER = ["_pre", "exec", "howtoread", "whatwelooked", "standards", "compare",
+                     "mostimportant", "snapshot", "findings", "conflicts", "ombudsman", "nosig",
+                     "appendix", "software"]
+    story = _assemble_sections(story, SECTION_ORDER)
     doc.build(_reflow(story), onFirstPage=_footer, onLaterPages=_footer)
     print(f"Wrote {out_path}")
     _post_render_audit(out_path)   # C-0/C-4/SB-4/SB-5: glyph + overflow audit on the rendered PDF
@@ -8658,7 +10427,10 @@ def _scope_sentence(acct, debug=None):
         parts.append(f"{acct.excluded_no_date:,} ({pc(acct.excluded_no_date)}%) were excluded for no "
                      "confirmable test date")
     remainder = (" The remaining " + "; ".join(parts) + "." ) if parts else " 0 were carried from prior runs."
-    return (f"<i>Scope: the full state registry for this window ({acct.window_total:,} products). This run "
+    return (f"<i>Scope: the full state registry prefilter for these dates "
+            f"({acct.window_total:,} registry records retrieved and prefiltered on APPROVAL date — "
+            f"records are then included or excluded on their COA TEST date, a different field; see the "
+            f"Reconciled Verification Breakdown). This run "
             f"<b>live-verified {acct.live_verified_total:,} of {acct.window_total:,} "
             f"({pc(acct.live_verified_total)}% of the window)</b> against their source COAs.{remainder} "
             "See the Reconciled Verification Breakdown and Date-Window Integrity sections.</i>")
@@ -9210,6 +10982,183 @@ def write_outputs(ctx):
          _cval(p, "total_cannabinoids") or _cval(p, "total_active"),
          p.registration_number, p.report_url, p._coa_status] for i, (p, key, val) in enumerate(ctx["thc_flower"], 1)])
 
+    # V18.5 §4 — case-level heavy-metal extraction gap inventory.
+    _w(P("heavy_metal_extraction_gaps.csv"),
+       ["metal", "product", "producer", "laboratory", "coa_test_date", "registration_number",
+        "ocr_used", "recovered_text_chars", "raw_text_captured", "status_captured",
+        "diagnosed_reason", "interpretation", "coa_url"], ctx.get("metal_gap_rows") or [])
+    _mgs = ctx.get("metal_gap_summary") or {}
+    _w(P("heavy_metal_panel_denominators.csv"),
+       ["metal", "panels_reported_on", "panels_parsed", "panels_unextracted", "pct_parsed"],
+       [[k.title(), v["reported_panels"], v["parsed_panels"], v["gap_panels"],
+         (round(v["pct_parsed"], 1) if v["pct_parsed"] is not None else "")]
+        for k, v in sorted(_mgs.items())])
+
+    # V18.6 — triggered COA document forensics: one row per compared document, FULL hashes and the
+    # raw metadata values alongside the normalized ones so the source can be audited.
+    _fxx = ctx.get("coa_forensics") or []
+    _fx_rows = []
+    for _e in _fxx:
+        _c = _e["case"]
+        for _m in (_c.get("members") or []):
+            _reg = (_m.get("cfp") or {}).get("reg") or ""
+            _d = (_e["docs"] or {}).get(_reg) or {}
+            _pm, _xm = (_d.get("info") or {}), (_d.get("xmp") or {})
+            _cre, _ctz = _pdf_date_parse(_pm.get("CreationDate"))
+            _mod, _mtz = _pdf_date_parse(_pm.get("ModDate"))
+            _fx_rows.append([
+                _c.get("product", ""), _c.get("producer", ""), _c.get("product_type", ""),
+                _c.get("shared_id", ""), _c.get("analyte", ""), _c.get("severity", ""),
+                _c.get("kind", ""), _c.get("change_class", ""), _c.get("change_label", ""),
+                _c.get("identity_verdict", ""), _c.get("identity_reason", ""),
+                "; ".join(_e["labels"]), _e["confidence"],
+                ("yes" if _e.get("hash_identical") else "no"),
+                ("yes" if _e.get("content_identical") else "no"),
+                _reg, _m.get("lab", ""), _m.get("date_str", ""),
+                (_m.get("raw") if _m.get("raw") not in (None, "") else _m.get("value")),
+                (_m.get("status") or "").upper(), _m.get("limit", ""), _m.get("unit", ""),
+                ("yes" if _d.get("available") else "no"), _d.get("reason", ""),
+                _d.get("sha256", ""), _d.get("content_text_sha256", ""),
+                _d.get("file_bytes", ""), _d.get("pages", ""), _d.get("pdf_version", ""),
+                _d.get("startxref_count", ""), _d.get("eof_count", ""),
+                _d.get("incremental_updates", ""),
+                ("yes" if _d.get("has_signature") else "no"), _d.get("signature_byteranges", ""),
+                _d.get("signature_count", ""), _d.get("post_signing_modification", ""),
+                _d.get("signature_determination", ""), _d.get("cryptographic_digest_check", ""),
+                json.dumps((_d.get("signatures") or {}).get("signatures") or [])[:3000],
+                (_d.get("http") or {}).get("http_last_modified", ""),
+                (_d.get("http") or {}).get("http_etag", ""),
+                (_d.get("http") or {}).get("http_content_length", ""),
+                (_d.get("http") or {}).get("http_content_type", ""),
+                (_d.get("http") or {}).get("http_date", ""),
+                (_d.get("http") or {}).get("http_server", ""),
+                (_d.get("http") or {}).get("http_content_disposition", ""),
+                (_d.get("http") or {}).get("http_cache_control", ""),
+                (_d.get("http") or {}).get("http_transfer_encoding", ""),
+                (_d.get("http") or {}).get("http_method", ""),
+                ("yes" if (_d.get("http") or {}).get("http_validators_present") else "no"),
+                (_d.get("http") or {}).get("http_validator_note", ""),
+                (_d.get("http") or {}).get("http_status", ""),
+                (_d.get("http") or {}).get("http_final_url", ""),
+                (_d.get("http") or {}).get("http_fetched_at_utc", ""),
+                ("yes" if _d.get("has_embedded_files") else "no"), _d.get("annotation_objects", ""),
+                _pm.get("Author", ""), _pm.get("Creator", ""), _pm.get("Producer", ""),
+                _pm.get("Title", ""), _pm.get("Subject", ""), _pm.get("Keywords", ""),
+                _cre or "", _ctz or "", _mod or "", _mtz or "",
+                (_d.get("info_raw") or {}).get("CreationDate", ""),
+                (_d.get("info_raw") or {}).get("ModDate", ""),
+                _xm.get("xmp_create_date", ""), _xm.get("xmp_modify_date", ""),
+                _xm.get("xmp_metadata_date", ""), _xm.get("xmp_creator_tool", ""),
+                _xm.get("xmp_document_id", ""), _xm.get("xmp_instance_id", ""),
+                _xm.get("xmp_original_doc_id", ""), _xm.get("xmp_producer", ""),
+                ("yes" if _d.get("xmp_present") else "no"),
+                _d.get("acquired_at_local", ""), _d.get("source_url", ""),
+                _d.get("parser_version", ""), ("yes" if _d.get("reused_from_store") else "no"),
+                " | ".join(f"{g['signal']} [{g['confidence']}] evidence={g['evidence']} "
+                           f"alternatives={g['alternative_explanations']}"
+                           for g in (_e.get("signals") or [])),
+                "; ".join(_e["unexplained"]),
+                (_m.get("coa_url") or (_m.get("cfp") or {}).get("report_url") or ""),
+                "PDF timestamps are FILE-level events, NOT laboratory revision dates. Acquisition "
+                "timestamps are CannaScope's own. Nothing here evidences misconduct.",
+            ])
+    _w(P("coa_conflict_forensics.csv"),
+       ["product", "producer", "product_type", "shared_identifiers", "analyte", "severity",
+        "conflict_kind", "change_class", "change_label", "identity_verdict", "identity_reason",
+        "document_relationship", "evidence_confidence", "documents_byte_identical",
+        "documents_content_identical", "registration_number", "laboratory", "coa_test_date",
+        "reported_value", "status", "action_limit", "unit", "source_document_preserved",
+        "unavailable_reason", "document_sha256_full", "content_text_sha256", "file_bytes",
+        "pdf_pages", "pdf_version", "startxref_count", "eof_count", "incremental_updates",
+        "has_digital_signature", "signature_byterange_count", "signature_count",
+        "post_signing_modification", "signature_determination_basis",
+        "cryptographic_digest_check", "signature_detail_json",
+        "http_last_modified", "http_etag", "http_content_length", "http_content_type",
+        "http_date", "http_server", "http_content_disposition", "http_cache_control",
+        "http_transfer_encoding", "http_method", "http_version_validators_present",
+        "http_validator_note", "http_status", "http_final_url", "http_fetched_at_utc",
+        "has_embedded_files",
+        "annotation_objects", "pdf_author", "pdf_creator", "pdf_producer", "pdf_title",
+        "pdf_subject", "pdf_keywords", "pdf_created_normalized", "pdf_created_tz",
+        "pdf_modified_normalized", "pdf_modified_tz", "pdf_created_raw", "pdf_modified_raw",
+        "xmp_create_date", "xmp_modify_date", "xmp_metadata_date", "xmp_creator_tool",
+        "xmp_document_id", "xmp_instance_id", "xmp_original_document_id", "xmp_producer",
+        "xmp_present", "acquired_at_local", "source_url", "forensic_parser_version",
+        "reused_from_store", "metadata_review_signals", "unexplained", "coa_url",
+        "interpretive_caveat"], _fx_rows)
+
+    # V18.4 — per-laboratory microbial reporting precision + non-detect patterns (labs never pooled).
+    _lpx = ctx.get("lab_precision") or {}
+    _lp_rows, _nd_rows, _lpb_rows = [], [], []
+    for _k, _blk in _lpx.items():
+        for _lab, _d in sorted(_blk["labs"].items()):
+            _m = _d.get("method") or {}
+            _lp_rows.append([
+                _blk["display"], _lab, _blk["limit"], _blk["unit"],
+                _d["n_records"], _d["n_nondetect"], round(_d["pct_nondetect"], 1), _d["n_measurements"],
+                (round(_d["pct_x100"], 1) if _d["pct_x100"] is not None else ""),
+                (round(_d["pct_x50"], 1) if _d["pct_x50"] is not None else ""),
+                (round(_d["pct_x1000"], 1) if _d["pct_x1000"] is not None else ""),
+                (round(_d["pct_not_x10"], 1) if _d["pct_not_x10"] is not None else ""),
+                _d["distinct_values"], _d["n_high"],
+                (round(_d["pct_high_exact_1000"], 1) if _d["pct_high_exact_1000"] is not None else ""),
+                _d["near_band_n"], _d["over_limit_n"],
+                "; ".join(f"{v:g} x{c}" for v, c in _d["top_values"]),
+                _m.get("sampled_coas", ""), _m.get("methods_printed", ""), _m.get("reporting_note", ""),
+            ])
+            _nd_rows.append([
+                _blk["display"], _lab, _d["n_records"], _d["n_nondetect"],
+                round(_d["pct_nondetect"], 1), _d["lod_distinct"], _d["lod_distinct_strings"],
+                (_d["lod_min"] if _d["lod_min"] is not None else ""),
+                (_d["lod_median"] if _d["lod_median"] is not None else ""),
+                (_d["lod_max"] if _d["lod_max"] is not None else ""),
+                (round(_d["lod_dominance"], 1) if _d["lod_dominance"] is not None else ""),
+                "; ".join(f"{r or '(blank)'} x{c}" for r, c in _d["lod_top"]),
+                ("FIXED reporting limit" if _d["lod_distinct"] <= 2
+                 else "VARIABLE (dilution/method-dependent) limits"),
+                "A '<X' result is an UPPER BOUND, not a measurement of X; never counted as a measured value.",
+            ])
+            for _b in _d["bands"]:
+                _lpb_rows.append([_blk["display"], _lab, _b["band"], _b["n"],
+                                  round(_b["pct_x1000"], 1), round(_b["pct_x100"], 1),
+                                  round(_b["pct_x50"], 1), _b["median_sigfigs"]])
+    _w(P("lab_reporting_precision.csv"),
+       ["analyte", "laboratory", "action_limit", "unit", "results_total", "nondetects",
+        "pct_nondetect", "measurements", "pct_mult_100", "pct_mult_50", "pct_mult_1000",
+        "pct_not_mult_10", "distinct_measured_values", "measurements_ge_10k",
+        "pct_ge10k_exact_mult_1000", "near_limit_95_100_n", "over_limit_n",
+        "most_frequent_exact_values", "method_coas_sampled", "methods_printed_on_coas",
+        "reporting_note"], _lp_rows)
+    _w(P("lab_nondetect_patterns.csv"),
+       ["analyte", "laboratory", "results_total", "nondetects", "pct_nondetect",
+        "distinct_lod_values", "distinct_lod_strings", "lod_min", "lod_median", "lod_max",
+        "single_lod_dominance_pct", "lod_strings_top", "limit_regime", "interpretation"], _nd_rows)
+    _w(P("lab_precision_by_magnitude.csv"),
+       ["analyte", "laboratory", "magnitude_band", "n", "pct_mult_1000", "pct_mult_100",
+        "pct_mult_50", "median_significant_figures"], _lpb_rows)
+
+    # V18.2 — every >35% flower row is exported, in the bucket it was placed in, so nothing the report
+    # withholds from Section A is undocumented.
+    _mo = ctx.get("potency_medical_only_flower") or []
+    _w(P("medical_only_flower_above_cap.csv"),
+       ["rank", "product", "producer_dba", "official_dosage_form", "lab", "total_thc_pct", "over_35_by",
+        "market_designation_registry", "legal_status", "coa", "report_url"],
+       [[i, tcase(p.product_name), ident.resolve(p.producer)["label"], tcase(p.dosage_form),
+         lab_name(p, lmap), f"{val:g}", f"{val-THC_REVIEW_PCT:.1f}",
+         "Medical Marijuana Only",
+         "LAWFUL - restricted to qualifying patients, consistent with the potency rule (NOT a violation)",
+         p.registration_number, p.report_url] for i, (p, _k, val, _st) in enumerate(_mo, 1)])
+
+    _tc = ctx.get("potency_typeconflict") or []
+    _w(P("product_type_conflict_held.csv"),
+       ["rank", "product", "producer_dba", "official_dosage_form", "lab", "total_thc_pct",
+        "why_held", "coa", "report_url"],
+       [[i, tcase(p.product_name), ident.resolve(p.producer)["label"], tcase(p.dosage_form),
+         lab_name(p, lmap), f"{val:g}",
+         "Official dosage form indicates ordinary flower but the product name indicates infused/"
+         "concentrate/vape - HELD for product-type review, not analyzed as ordinary flower",
+         p.registration_number, p.report_url] for i, (p, _k, val) in enumerate(_tc, 1)])
+
     # (potency-reference CSVs removed — both the infused and vape/extract potency sections were dropped)
 
     # COA verification queue
@@ -9726,6 +11675,41 @@ def _norm_id(s):
     return re.sub(r"[^A-Za-z0-9]", "", (s or "")).upper()
 
 
+# ── V18 FIX: conflict-fingerprint identifier coverage ─────────────────────────────────────
+# DEMONSTRATED DEFECT (V17.6.0 and earlier): labeled-identifier extraction captured only the FIRST
+# token immediately after the label (<=4 separator chars; the value class excluded spaces). Northeast
+# Laboratories COAs print the PRODUCT DESCRIPTION between the label and the identifier, and the
+# identifier is a SPACE-GROUPED 16-digit BioTrack/METRC tag, e.g.
+#     "Biotrack ID: Flower, 3.5g - Sunshine Daydream 7737 7353 4560 1008"
+# The narrow pattern captured "Flower" (no digit -> rejected) and could NEVER reach the real tag.
+# MEASURED EFFECT: of the 2026-01-01..2026-10-19 window, 1,025 Northeast COAs produced ZERO conflict
+# fingerprints (0.0% coverage) while Analytics Labs was fully covered (294/294 in a sampled audit).
+# Because build_conflict_fingerprint() returns None without a strong identifier, every Northeast COA
+# was silently excluded from duplicate / amended-certificate / cross-lab-retest / fail-to-pass
+# detection -- and Northeast is ~60% of the historical dataset (20,320 of 33,692 cached COAs).
+# FIX: a LINE-SCOPED FALLBACK that runs ONLY when the narrow pass found nothing for that key, so
+# previously-working layouts cannot regress.
+# Grouped digit tag: 3-6 groups of 4 digits, space/hyphen separated (BioTrack / METRC package tags).
+_GROUPED_TAG_RX = re.compile(r"\b\d{4}(?:[\s\-]\d{4}){2,5}\b")
+# Fallback single token: >=6 chars, digit-bearing.
+_TAIL_TOKEN_RX = re.compile(r"\b(?=[A-Za-z0-9\-_]*\d)[A-Za-z0-9][A-Za-z0-9\-_]{5,40}\b")
+
+
+def _id_from_line_tail(text, mend):
+    """Scan the REMAINDER OF THE LINE after a matched identifier label for a real identifier.
+    Prefers a space-grouped digit tag (BioTrack/METRC), else a digit-bearing token >=6 chars."""
+    nl = text.find("\n", mend)
+    tail = text[mend: nl if nl != -1 else min(len(text), mend + 300)]
+    g = _GROUPED_TAG_RX.search(tail)
+    if g:
+        return g.group(0)
+    for t in _TAIL_TOKEN_RX.finditer(tail):
+        n = _norm_id(t.group(0))
+        if len(n) >= 6 and re.search(r"\d", n):
+            return t.group(0)
+    return None
+
+
 def extract_coa_identifiers(text):
     """First labeled batch / lot / BioTrack / sample / product-code / COA number found
     in the COA text. Returns {field: raw_value}. Never raises."""
@@ -9738,6 +11722,20 @@ def extract_coa_identifiers(text):
             if len(n) < 4 or not re.search(r"\d", n):
                 continue
             ids[key] = val
+            break
+        if key in ids:
+            continue
+        # V18 LINE-SCOPED FALLBACK: the label is present but the narrow value pattern missed the
+        # real identifier (description text between label and id, and/or a space-grouped digit tag).
+        lrx = re.compile(r"\b" + lab, re.I)
+        for m in lrx.finditer(text):
+            cand = _id_from_line_tail(text, m.end())
+            if not cand:
+                continue
+            n = _norm_id(cand)
+            if len(n) < 4 or not re.search(r"\d", n):
+                continue
+            ids[key] = cand
             break
     return ids
 
@@ -9775,15 +11773,54 @@ _PASSFAIL_LEGEND_RX = re.compile(r"pass\s*/\s*fail|fail\s*/\s*pass|pass\s+or\s+f
 _PASS_RX = re.compile(r"\bpass(?:ed|es)?\b", re.I)
 
 
-def _safe_fail_verdict(text):
-    """True iff text carries a genuine FAIL verdict on a regulated safety test — not a
-    'Pass/Fail' column header. Returns the matched fail-page-eligible boolean."""
-    for m in _FAIL_STRICT_RX.finditer(text):
-        if _PASSFAIL_LEGEND_RX.search(text[max(0, m.start() - 14): m.end() + 14]):
-            continue   # part of a 'Pass/Fail' legend, not a verdict
-        if _SAFE_TERM_RX.search(text[max(0, m.start() - 100): m.end() + 100]):
-            return True
+# V18.8 — OCR COLUMN-STACK GUARD. Demonstrated on Curaleaf MMBR.0026360: a 12-page SCANNED COA
+# with NO text layer (pdfium recovers 0 characters; OCR recovers 18,193). OCR flattens the vertical
+# Status column into a stacked run of legend values, producing literally:
+#     "... Qualifiers Certificate of Analysis 5 of 5 Fail Status Fail Pass Pass Pass Pass Pass Pass
+#      Pass Pass Pass Mycotoxins Analyte B1 B2 ..."
+# `_FAIL_STRICT_RX` matched "Status Fail" and "Mycotoxins" fell inside the +/-100-character safety
+# term window, so a phantom FAIL verdict was raised. The document in fact carries 179 "Pass" tokens
+# against 3 "Fail" tokens, every "Fail" sits inside a run of stacked "Pass" values, no numeric value
+# anywhere exceeds 100,000, and the parsed yeast & mold is PASS at 3,300 against a 100,000 limit.
+# The pre-existing guard only recognised a literal "Pass/Fail" slash within +/-14 characters, which a
+# flattened column never contains.
+_PASS_RUN_RX = re.compile(r"(?:\bpass\b[\s,;|/\\-]*){3,}", re.I)
+_STATUS_STACK_RX = re.compile(r"\bfail\b[\s|]{0,4}status\b|\bstatus\b[\s|]{0,4}fail\b", re.I)
+
+
+def _fail_match_is_column_legend(text, m):
+    """True when a matched 'fail' token belongs to a PASS/FAIL legend or a flattened status column
+    rather than being a verdict on a result row."""
+    if _PASSFAIL_LEGEND_RX.search(text[max(0, m.start() - 14): m.end() + 14]):
+        return True
+    win = text[max(0, m.start() - 90): m.end() + 140]
+    if _PASS_RUN_RX.search(win):          # stacked legend values around the token
+        return True
+    if _STATUS_STACK_RX.search(win) and not re.search(r"\d{3,}", win):
+        return True                        # header stack with no result number anywhere near it
     return False
+
+
+def _safe_fail_verdict(text, detail=None):
+    """True iff text carries a genuine FAIL verdict on a regulated safety test — not a
+    'Pass/Fail' column header and not an OCR-flattened status column.
+
+    When `detail` is a dict it receives the evidence counts behind the decision."""
+    fails = list(_FAIL_STRICT_RX.finditer(text))
+    legend_only = 0
+    genuine = False
+    for m in fails:
+        if _fail_match_is_column_legend(text, m):
+            legend_only += 1
+            continue
+        if _SAFE_TERM_RX.search(text[max(0, m.start() - 100): m.end() + 100]):
+            genuine = True
+    if detail is not None:
+        detail["fail_tokens"] = len(fails)
+        detail["fail_tokens_legend_only"] = legend_only
+        detail["pass_tokens"] = len(_PASS_RX.findall(text))
+        detail["genuine_fail_verdict"] = genuine
+    return genuine
 
 
 def _coa_pages_text(path):
@@ -9820,7 +11857,8 @@ def scan_internal_conflict(text, path=""):
     labs = sorted(set(find_labs_in_text(text)))
     multi_lab = len(labs) >= 2
     has_pass = bool(_PASS_RX.search(text))
-    safe_fail = _safe_fail_verdict(text)
+    _ev = {}
+    safe_fail = _safe_fail_verdict(text, _ev)
     if not (multi_lab or (safe_fail and has_pass)):
         return None
     lab_pages, fail_pages, pass_pages = {}, [], []
@@ -9833,9 +11871,31 @@ def scan_internal_conflict(text, path=""):
             fail_pages.append(i)
         if _PASS_RX.search(pg):
             pass_pages.append(i)
+    fail_pages = sorted(set(fail_pages))
+    # V18.8: SOURCE CONTRADICTION vs PARSER ERROR. Publish a source-document inconsistency only when
+    # the SOURCE itself disagrees. A fail verdict that cannot be localized to any page while pages
+    # WERE readable, or one that exists only as a legend token, is a parser/OCR artefact.
+    _unlocalizable = bool(safe_fail and pages and not fail_pages)
+    _legend_dominant = bool(_ev.get("fail_tokens_legend_only")
+                            and not _ev.get("genuine_fail_verdict"))
+    _reasons = []
+    if _legend_dominant:
+        _reasons.append(f"all {_ev.get('fail_tokens_legend_only', 0)} 'fail' token(s) sit in a "
+                        f"Pass/Fail legend or a flattened status column")
+    if _unlocalizable:
+        _reasons.append(f"the fail wording could not be localized to any of the {len(pages)} "
+                        f"readable page(s)")
+    if _ev.get("pass_tokens") and _ev.get("fail_tokens") and \
+            _ev["pass_tokens"] >= 20 * _ev["fail_tokens"]:
+        _reasons.append(f"the document carries {_ev['pass_tokens']} 'pass' token(s) against only "
+                        f"{_ev['fail_tokens']} 'fail' token(s)")
+    verdict = ("PARSER_ERROR_SUSPECTED" if (_legend_dominant or _unlocalizable)
+               else ("SOURCE_DOCUMENT_INTERNAL_INCONSISTENCY" if (safe_fail and has_pass)
+                     else "MULTI_LAB_IDENTITY_IN_ONE_DOCUMENT" if multi_lab else "NONE"))
     return dict(labs=labs, multi_lab=multi_lab, safe_fail=safe_fail, has_pass=has_pass,
-                lab_pages=lab_pages, fail_pages=sorted(set(fail_pages)),
-                pass_pages=sorted(set(pass_pages)), n_pages=len(pages))
+                lab_pages=lab_pages, fail_pages=fail_pages,
+                pass_pages=sorted(set(pass_pages)), n_pages=len(pages),
+                evidence=_ev, verdict=verdict, verdict_reasons=_reasons)
 
 
 def _conflict_date(p):
@@ -9951,6 +12011,11 @@ def build_conflict_fingerprint(p, watch):
         "date": list(dt) if dt else None,
         "date_str": test_date(p) or "",
         "strong_ids": strong,
+        # V18.6: the labeled ids are retained (not just the label-stripped union) because ID CLASS
+        # decides identity. A LOT/BATCH/BioTrack id identifies a PHYSICAL LOT; a SAMPLE/ORDER id
+        # identifies a laboratory WORK ORDER and is reused across different lots in one submission.
+        "ids_labeled": {k: _norm_id(v) for k, v in (getattr(p, "_ids", {}) or {}).items()
+                        if v and len(_norm_id(v)) >= 4},
         "shared_id": _shared_id_label(p),
         "internal": internal,
         "cats": cats,
@@ -10359,7 +12424,20 @@ def _diff_text(a, b):
 
 # What CHANGED between the two COAs — the primary thing a reviewer wants to see first. Ordered so the
 # section can lead with result changes and end with metadata-only differences.
-_CHANGE_RANK = {"compliance_changed": 3, "result_changed": 2, "metadata_only": 1}
+_CHANGE_RANK = {"compliance_changed": 4, "within_document_inconsistency": 3,
+                "result_changed": 2, "metadata_only": 1, "identity_mismatch": 0,
+                "parser_error_suspected": 0}
+# MODULE-LEVEL so every section can label a change class. It was previously defined at indent 8
+# inside a conditional render branch, so any other section referencing it raised NameError when that
+# branch did not execute -- which is exactly what aborted the first V18.6.0 render.
+CHANGE_TAGS = {
+    "compliance_changed": ("#C0392B", "RESULT CHANGED — compliance outcome"),
+    "within_document_inconsistency": ("#C0392B", "ONE DOCUMENT CONTRADICTS ITSELF"),
+    "result_changed": ("#9A6B00", "RESULT CHANGED"),
+    "metadata_only": ("#5b6b7a", "METADATA ONLY — results identical"),
+    "identity_mismatch": ("#5b6b7a", "IDENTITY MATCHING ERROR — not the same lot"),
+    "parser_error_suspected": ("#5b6b7a", "PARSER / OCR ARTEFACT — not a source contradiction"),
+}
 
 
 def _classify_change(a, b, kind):
@@ -10372,7 +12450,12 @@ def _classify_change(a, b, kind):
       metadata_only      — the reported results are identical; only administrative fields differ.
     change_size is a 0+ magnitude (RPD%) used to order result_changed cases big-first."""
     if kind == "within-document":
-        return ("compliance_changed", 1e9, True, "Conflicting results within one document")
+        # V18.6 FIX: a single COA that contradicts itself has NO before/after, so it is not a
+        # compliance OUTCOME CHANGE. V18.5.1 labelled MMBR.0026360 a changed compliance outcome while
+        # showing FAIL and FAIL for the same COA reference -- there was no reversal, only one document
+        # whose own summary and detail lines disagree. It gets its own class and its own wording.
+        return ("within_document_inconsistency", 1e9, True,
+                "One document contradicts itself (summary vs detail) — not a before/after change")
     sa, sb = a.get("status"), b.get("status")
     adverse, clean = {"FAIL", "DETECTED"}, {"PASS", "ND"}
     if ({sa, sb} & adverse) and ({sa, sb} & clean):
@@ -10485,7 +12568,11 @@ def _compare_group(group, watch):
 def _internal_finding(cfp, watch):
     intl = cfp.get("internal") or {}
     labs = intl.get("labs") or []
-    sev = "High" if (intl.get("safe_fail") and intl.get("has_pass")) else "Low"
+    _verdict = intl.get("verdict") or ""
+    _parser_suspect = (_verdict == "PARSER_ERROR_SUSPECTED")
+    # A suspected parser artefact is never a High-severity document finding.
+    sev = ("Low" if _parser_suspect
+           else "High" if (intl.get("safe_fail") and intl.get("has_pass")) else "Low")
     lp = intl.get("lab_pages") or {}
     lab_txt = "; ".join(f"{nm} (p. {', '.join(map(str, pg))})" if pg else nm
                         for nm, pg in lp.items()) or "; ".join(labs)
@@ -10498,12 +12585,1102 @@ def _internal_finding(cfp, watch):
     m = _member(cfp, rec, pages_note="; ".join(pages))
     f = _make_finding("Within-document (single COA)", [m, m], sev, kind="within-document",
                       timeline="; ".join(pages),
-                      note=("This single COA document appears to contain more than one laboratory identity"
-                            + (" and a passing summary alongside a failing regulated-test result"
-                               if (intl.get("safe_fail") and intl.get("has_pass")) else "")
-                            + ". Detected lab identities: " + lab_txt + "."))
+                      note=(("PARSER / OCR ARTEFACT SUSPECTED — the SOURCE document does not "
+                              "appear to contradict itself. "
+                              + ("; ".join(intl.get("verdict_reasons") or [])).capitalize()
+                              + ". This is reported as a CannaScope extraction limitation, NOT as a "
+                                "finding about the product or the laboratory.")
+                             if _parser_suspect else
+                             ("This single COA document appears to contain more than one laboratory "
+                              "identity"
+                              + (" and a passing summary alongside a failing regulated-test result"
+                                 if (intl.get("safe_fail") and intl.get("has_pass")) else "")
+                              + ". Detected lab identities: " + lab_txt + ".")))
     f["labs_in_doc"] = labs
+    f["internal_verdict"] = _verdict
+    f["internal_verdict_reasons"] = intl.get("verdict_reasons") or []
+    if _parser_suspect:
+        f["change_class"] = "parser_error_suspected"
+        f["change_label"] = ("Parser/OCR artefact suspected — the source document does not "
+                             "contradict itself")
+        f["relationship"] = "Potential parser or identity-matching error"
+        f["change_substantial"] = False
+        f["change_size"] = 0.0
     return f
+
+
+# ══ V18.5: EVENT-TRIGGERED COA DOCUMENT FORENSICS ════════════════════════════════════════════════
+# Deep metadata extraction is EXPENSIVE, so it runs ONLY for cases the conflict detector has already
+# flagged (multiple COAs on one lot, FAIL<->PASS reversals, amended certificates, changed source
+# documents, chronology contradictions). It never runs over every COA.
+#
+# CRITICAL INTERPRETIVE RULE, applied throughout: PDF METADATA IS NOT A LABORATORY EVENT. A PDF
+# ModDate is the date the FILE was written, which may be a re-render, a portal re-export, or a scan.
+# It is NOT evidence that a laboratory changed a test result. Download and cache timestamps are ours,
+# not the laboratory's. Nothing here is evidence of fraud, manipulation or wrongdoing, and legitimate
+# retesting, remediation and document regeneration all produce exactly these signatures.
+FORENSIC_STORE = os.path.join(OUT_DIR, "COA Forensic Metadata.json")
+_FORENSIC_PDF_KEYS = ("CreationDate", "ModDate", "Producer", "Creator", "Title",
+                      "Author", "Subject", "Keywords", "Trapped")
+
+
+def _load_forensic_store():
+    try:
+        with open(FORENSIC_STORE, encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_forensic_store(store):
+    try:
+        tmp = FORENSIC_STORE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(store, f)
+        os.replace(tmp, FORENSIC_STORE)
+    except Exception:
+        pass
+
+
+def _sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for blk in iter(lambda: f.read(1 << 20), b""):
+                h.update(blk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+# ── Hash-addressed ORIGINAL-DOCUMENT preservation store ──────────────────────────────────────────
+# WHY THIS EXISTS. The scan deletes a cached COA PDF as soon as the record produces no severity flag
+# (see the `interesting`/`os.remove(v4.cache_path(p))` branch in the scan loop). Conflict detection
+# runs AFTERWARDS, from fingerprints -- so by the time a conflict is known, its source documents may
+# already be gone. That is exactly why V18.5.1 reported 2 examined cases and 0 preserved documents.
+# Fix: a SEPARATE, hash-addressed store that conflict candidates are copied into and never pruned
+# from, plus a targeted re-fetch for candidates whose bytes are no longer on disk.
+FORENSIC_ORIGINALS_DIR = os.path.join(OUT_DIR, "COA Forensic Originals")
+FORENSIC_MANIFEST = os.path.join(OUT_DIR, "COA Forensic Manifest.json")
+FORENSIC_PARSER_VERSION = "3"   # 3: signature byte-range validation + HTTP source metadata   # bump to force re-analysis of stored records
+
+
+def _load_forensic_manifest():
+    try:
+        with open(FORENSIC_MANIFEST, encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_forensic_manifest(man):
+    try:
+        os.makedirs(os.path.dirname(FORENSIC_MANIFEST) or ".", exist_ok=True)
+        tmp = FORENSIC_MANIFEST + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(man, f, indent=1)
+        os.replace(tmp, FORENSIC_MANIFEST)
+    except Exception:
+        pass
+
+
+def _sha256_bytes(b):
+    import hashlib
+    return hashlib.sha256(b).hexdigest()
+
+
+def _sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for blk in iter(lambda: f.read(1 << 20), b""):
+                h.update(blk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
+def preserve_original_pdf(reg, raw=None, src_path=None, source_url="", manifest=None,
+                          lot_sample="", http_meta=None):
+    """Copy a COA's ORIGINAL bytes into the hash-addressed store. Never overwrites: identical bytes
+    de-duplicate to one file, and a DIFFERENT version of the same registration is preserved
+    alongside the earlier one under its own hash. Returns (sha256, stored_path) or (None, None)."""
+    try:
+        if raw is None:
+            if not src_path or not os.path.exists(src_path):
+                return (None, None)
+            with open(src_path, "rb") as f:
+                raw = f.read()
+        if not raw or not raw[:5].startswith(b"%PDF"):
+            return (None, None)
+        sha = _sha256_bytes(raw)
+        os.makedirs(FORENSIC_ORIGINALS_DIR, exist_ok=True)
+        dest = os.path.join(FORENSIC_ORIGINALS_DIR, f"{sha}.pdf")
+        if not os.path.exists(dest):          # de-dupe; never rewrite an existing original
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, dest)
+        if manifest is not None:
+            ent = manifest.setdefault(reg, {"registration_number": reg, "versions": []})
+            if not any(v.get("sha256") == sha for v in ent["versions"]):
+                _v = {"sha256": sha, "stored_file": os.path.basename(dest),
+                      "bytes": len(raw), "source_url": source_url,
+                      "retrieved_at": _now_str(), "lot_sample": lot_sample}
+                # Chain-of-custody: the server's own statements about this document.
+                if http_meta:
+                    _v["http"] = {k: v for k, v in http_meta.items() if v not in (None, "")}
+                ent["versions"].append(_v)
+        return (sha, dest)
+    except Exception:
+        return (None, None)
+
+
+# ── Deep PDF forensic extraction ────────────────────────────────────────────────────────────────
+_XMP_PATTERNS = {
+    "xmp_create_date":   rb"<xmp:CreateDate>([^<]{1,64})</xmp:CreateDate>",
+    "xmp_modify_date":   rb"<xmp:ModifyDate>([^<]{1,64})</xmp:ModifyDate>",
+    "xmp_metadata_date": rb"<xmp:MetadataDate>([^<]{1,64})</xmp:MetadataDate>",
+    "xmp_creator_tool":  rb"<xmp:CreatorTool>([^<]{1,160})</xmp:CreatorTool>",
+    "xmp_document_id":   rb"<xmpMM:DocumentID>([^<]{1,160})</xmpMM:DocumentID>",
+    "xmp_instance_id":   rb"<xmpMM:InstanceID>([^<]{1,160})</xmpMM:InstanceID>",
+    "xmp_original_doc_id": rb"<xmpMM:OriginalDocumentID>([^<]{1,160})</xmpMM:OriginalDocumentID>",
+    "xmp_producer":      rb"<pdf:Producer>([^<]{1,160})</pdf:Producer>",
+}
+_FORENSIC_PDF_KEYS = ("Author", "Creator", "Producer", "Title", "Subject", "Keywords",
+                      "CreationDate", "ModDate", "Trapped")
+
+
+def _clean_meta(v):
+    t = str(v or "")
+    for junk in ("\xfe\xff", "\xff\xfe", "\x00"):
+        t = t.replace(junk, "")
+    return t.strip()[:200]
+
+
+def extract_pdf_forensics(reg, store=None, raw_path=None, source_url=""):
+    """DEEP forensic metadata for ONE preserved COA PDF. Offline; no network, no OCR.
+
+    Reads the ORIGINAL BYTES (not extracted text) for: Info-dictionary fields, XMP packet dates and
+    identifiers, PDF header version, incremental-update/trailer structure, digital-signature
+    presence, embedded files/annotations, SHA-256 of the bytes, and a normalized page-text content
+    hash so FORMATTING-ONLY regeneration can be distinguished from a CONTENT change.
+
+    Hash-keyed reuse: a stored record is reused only when the hash AND the parser version match.
+    Raw values are preserved next to normalized ones so the source can be audited.
+    Never fabricates: an absent field is absent, and availability is always stated."""
+    reg = (reg or "").strip()
+    if not reg:
+        return {"available": False, "reason": "no registration number on the record"}
+    # Prefer an explicitly supplied path, then the preservation store, then the prunable scan cache.
+    cands = []
+    if raw_path:
+        cands.append(raw_path)
+    man = _load_forensic_manifest()
+    for v in ((man.get(reg) or {}).get("versions") or []):
+        cands.append(os.path.join(FORENSIC_ORIGINALS_DIR, v.get("stored_file") or ""))
+    cands.append(os.path.join(CACHE_DIR, f"{reg}.pdf"))
+    path = next((c for c in cands if c and os.path.exists(c)), None)
+    if not path:
+        return {"available": False, "registration_number": reg,
+                "reason": "no preserved source document on disk",
+                "note": ("the source portal publishes no document version history, so a version that "
+                         "was never captured is permanently unrecoverable")}
+    sha = _sha256_file(path)
+    # Carry the SERVER's own statements about this document from the preservation manifest.
+    _http_rec = {}
+    for v in ((man.get(reg) or {}).get("versions") or []):
+        if v.get("sha256") == sha and v.get("http"):
+            _http_rec = v["http"]
+            break
+    ckey = f"{reg}:{sha}:v{FORENSIC_PARSER_VERSION}"
+    if store is not None and ckey in store:
+        r = dict(store[ckey]); r["reused_from_store"] = True
+        return r
+    rec = {"available": True, "registration_number": reg, "local_path": path,
+           "sha256": sha, "sha256_short": sha[:16],
+           "file_bytes": os.path.getsize(path),
+           "source_url": source_url,
+           "acquired_at_local": datetime.datetime.fromtimestamp(
+               os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S"),
+           "acquired_timestamp_is_ours": True,
+           "parser_version": FORENSIC_PARSER_VERSION, "http": _http_rec,
+           "info": {}, "info_raw": {}, "xmp": {}, "pages": None,
+           "pdf_version": None, "startxref_count": None, "eof_count": None,
+           "incremental_updates": None, "has_signature": False, "signature_byteranges": 0,
+           "has_embedded_files": False, "annotation_objects": 0,
+           "content_text_sha256": None, "reused_from_store": False}
+    # ---- raw byte structure ----
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        m = re.match(rb"%PDF-(\d+\.\d+)", raw[:32])
+        if m:
+            rec["pdf_version"] = m.group(1).decode("ascii", "replace")
+        rec["startxref_count"] = raw.count(b"startxref")
+        rec["eof_count"] = raw.count(b"%%EOF")
+        # An incrementally-updated PDF appends a new body+xref+trailer: >1 startxref/EOF pair.
+        rec["incremental_updates"] = max(0, min(rec["startxref_count"], rec["eof_count"]) - 1)
+        rec["has_signature"] = bool(re.search(rb"/Type\s*/Sig|/SubFilter\s*/adbe|/ETSI\.CAdES", raw))
+        rec["signature_byteranges"] = len(re.findall(rb"/ByteRange", raw))
+        rec["has_embedded_files"] = bool(re.search(rb"/EmbeddedFile|/Filespec", raw))
+        rec["annotation_objects"] = len(re.findall(rb"/Annots", raw))
+        for k, pat in _XMP_PATTERNS.items():
+            mm = re.search(pat, raw)
+            if mm:
+                rec["xmp"][k] = _clean_meta(mm.group(1).decode("utf-8", "replace"))
+        rec["xmp_present"] = bool(rec["xmp"]) or bool(re.search(rb"<x:xmpmeta", raw))
+        # V18.7: validate every signature's declared /ByteRange against the real bytes, so
+        # post-signing modification is DETERMINED rather than merely suspected.
+        rec["signatures"] = validate_pdf_signatures(raw)
+        rec["post_signing_modification"] = rec["signatures"]["post_signing_modification"]
+        rec["signature_determination"] = rec["signatures"]["determination_basis"]
+        rec["signature_count"] = rec["signatures"]["signature_count"]
+        rec["cryptographic_digest_check"] = rec["signatures"]["cryptographic_digest_check"]
+    except Exception as e:
+        rec["structure_error"] = type(e).__name__
+        rec["xmp_present"] = False
+    # ---- Info dictionary + normalized content hash ----
+    try:
+        import pdfplumber
+        with pdfplumber.open(path) as doc:
+            md = doc.metadata or {}
+            rec["pages"] = len(doc.pages)
+            for k in _FORENSIC_PDF_KEYS:
+                if md.get(k) not in (None, ""):
+                    rec["info_raw"][k] = str(md.get(k))[:240]
+                    cv = _clean_meta(md.get(k))
+                    if cv:
+                        rec["info"][k] = cv
+            # Normalized content hash: all page text, whitespace-collapsed. Two PDFs with the same
+            # certificate content regenerated by different software share this hash while their
+            # byte hashes differ -- that is how "regenerated" is told from "amended".
+            txt = " ".join((pg.extract_text() or "") for pg in doc.pages)
+    except Exception as e:
+        rec["info_error"] = type(e).__name__
+        txt = ""
+    # Older scanned COAs open but expose 0 pages to pdfplumber, so fall back to the program's
+    # proven pdfium reader. OCR is deliberately NOT invoked here -- forensics must stay cheap, and
+    # an image-only document legitimately has no recoverable text layer to hash.
+    try:
+        if len(re.sub(r"\s+", "", txt or "")) < 40:
+            alt = v4._pdfium_text(path) or ""
+            if len(re.sub(r"\s+", "", alt)) > len(re.sub(r"\s+", "", txt or "")):
+                txt = alt
+                rec["content_text_source"] = "pdfium fallback"
+        norm = re.sub(r"\s+", " ", txt or "").strip().lower()
+        if norm:
+            rec["content_text_sha256"] = _sha256_bytes(norm.encode("utf-8", "replace"))
+            rec["content_text_chars"] = len(norm)
+        else:
+            rec["content_text_sha256"] = None
+            rec["content_text_note"] = ("no recoverable text layer (image-only document); content "
+                                        "comparison unavailable without OCR")
+    except Exception as e:
+        rec["content_hash_error"] = type(e).__name__
+    if store is not None:
+        store[ckey] = rec
+    return rec
+
+
+def _pdf_date_parse(v):
+    """PDF date string (D:YYYYMMDDHHmmSS+TZ) -> (iso_string, tz_string) preserving the original TZ."""
+    t = str(v or "").strip()
+    m = re.match(r"D?:?(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?(.*)", t)
+    if not m:
+        return (None, None)
+    y, mo, d, hh, mi, ss, tz = m.groups()
+    iso = f"{y}-{mo or '01'}-{d or '01'}"
+    if hh:
+        iso += f" {hh}:{mi or '00'}:{ss or '00'}"
+    return (iso, (tz or "").strip() or None)
+
+
+FORENSIC_RELATIONSHIPS = (
+    "Identical duplicate",
+    "Administrative-only document revision",
+    "Amended analytical result",
+    "Document replacement with unknown explanation",
+    "Same-lot retest",
+    "Cross-laboratory retest",
+    "Earlier FAIL -> later PASS",
+    "Earlier PASS -> later FAIL",
+    "Inconsistent or impossible chronology",
+    "Potential parser or identity-matching error",
+    "Insufficient evidence to determine the relationship",
+)
+
+
+def classify_conflict_forensics(case, docs):
+    """Evidence-based relationship classification. Returns (labels, confidence, unexplained[]).
+
+    Separates DOCUMENT-level observations from SUBSTANTIVE analytical conflicts, and distinguishes
+    "the same certificate regenerated into a new PDF" (byte hash differs, normalized content hash
+    matches) from "an amended analytical result" (content differs)."""
+    labels, unexplained = [], []
+    members = case.get("members") or []
+    vals = [m.get("value") for m in members if m.get("value") is not None]
+    stats = [(m.get("status") or "").upper() for m in members]
+    labs = {(m.get("lab") or "") for m in members if m.get("lab")}
+    avail = [d for d in docs.values() if d.get("available")]
+    byte_hashes = {d.get("sha256") for d in avail if d.get("sha256")}
+    content_hashes = {d.get("content_text_sha256") for d in avail if d.get("content_text_sha256")}
+    values_differ = (len({round(v, 6) for v in vals}) > 1) if len(vals) > 1 else False
+    status_differ = len({x for x in stats if x}) > 1
+
+    # Identity first: if the records are not the same physical lot, nothing else is a conflict.
+    if case.get("identity_verdict") == "lot_contradicted":
+        labels.append("Potential parser or identity-matching error")
+        unexplained.append("identity: " + (case.get("identity_reason") or "lot identifiers differ"))
+        return (labels, "HIGH - identifiers in the records themselves settle this", unexplained)
+
+    if case.get("kind") == "within-document":
+        labels.append("Document replacement with unknown explanation"
+                      if len(byte_hashes) > 1 else "Insufficient evidence to determine the relationship")
+        unexplained.append("a single certificate contradicts itself (summary status versus a detail "
+                           "line); there is no second document and therefore no before/after")
+        return (labels, ("MODERATE - one document preserved" if avail else
+                         "NONE - no source document preserved"), unexplained)
+
+    if len(avail) < 2:
+        labels.append("Insufficient evidence to determine the relationship")
+        unexplained.append(f"only {len(avail)} of {len(docs)} source document(s) could be preserved, "
+                           "so a document-level comparison is not possible")
+    else:
+        if len(byte_hashes) == 1 and not values_differ and not status_differ:
+            labels.append("Identical duplicate")
+        elif len(byte_hashes) > 1 and len(content_hashes) == 1 and not values_differ:
+            labels.append("Administrative-only document revision")
+            unexplained.append("the same certificate content was regenerated into a different PDF "
+                               "(byte hashes differ, normalized text content is identical); the "
+                               "reason for the re-issue is not stated in the documents")
+        elif len(byte_hashes) > 1 and not values_differ and not status_differ:
+            labels.append("Administrative-only document revision")
+            unexplained.append("the documents differ byte-for-byte while every compared analyte "
+                               "value and status is identical")
+        elif values_differ:
+            labels.append("Amended analytical result")
+
+    if case.get("fail_then_pass"):
+        labels.append("Earlier FAIL -> later PASS")
+    elif status_differ and "FAIL" in stats and stats and stats[0] in ("PASS", "ND"):
+        labels.append("Earlier PASS -> later FAIL")
+    if len(labs) > 1:
+        labels.append("Cross-laboratory retest")
+    elif len(labs) == 1 and values_differ:
+        labels.append("Same-lot retest")
+    if values_differ and not any(l in labels for l in
+                                 ("Amended analytical result", "Same-lot retest",
+                                  "Cross-laboratory retest")):
+        labels.append("Document replacement with unknown explanation")
+
+    # Byte-identical document filed under several registration numbers (identity observation only).
+    byh = {}
+    for reg, d in docs.items():
+        if d.get("available") and d.get("sha256"):
+            byh.setdefault(d["sha256"], []).append(reg)
+    for grp in [v for v in byh.values() if len(v) > 1]:
+        if "Identical duplicate" not in labels:
+            labels.append("Identical duplicate")
+        unexplained.append("byte-identical source document filed under "
+                           f"{len(grp)} registration numbers: {', '.join(sorted(grp))}")
+
+    if case.get("change_class") == "parser_conflict":
+        labels.append("Potential parser or identity-matching error")
+    if case.get("identity_verdict") == "order_id_only":
+        unexplained.append("lot identity is NOT corroborated: " + (case.get("identity_reason") or ""))
+
+    seen, out = set(), []
+    for l in labels:
+        if l not in seen:
+            seen.add(l); out.append(l)
+    if not out:
+        out = ["Insufficient evidence to determine the relationship"]
+    if len(avail) >= 2 and (values_differ or status_differ):
+        conf = "HIGH - two or more preserved source documents compared directly"
+    elif len(avail) >= 2:
+        conf = "MODERATE - documents compared; no analytical difference detected"
+    elif len(avail) == 1:
+        conf = "LOW - only one source document preserved"
+    else:
+        conf = "NONE - no source documents preserved"
+    return (out, conf, unexplained)
+
+
+# ── Metadata REVIEW SIGNALS: each carries an evidence basis, a confidence, and alternatives ──────
+def forensic_anomaly_signals(case, docs):
+    """Metadata observations that may warrant a look. NONE is evidence of wrongdoing: scanning,
+    exporting, portal regeneration, amendment and retesting all produce these signatures."""
+    out = []
+
+    def sig(name, basis, confidence, alternatives):
+        out.append({"signal": name, "evidence": basis, "confidence": confidence,
+                    "alternative_explanations": alternatives})
+
+    members = case.get("members") or []
+    for reg, d in docs.items():
+        if not d.get("available"):
+            continue
+        info = d.get("info") or {}
+        xmp = d.get("xmp") or {}
+        cre, _ = _pdf_date_parse(info.get("CreationDate"))
+        mod, _ = _pdf_date_parse(info.get("ModDate"))
+        md = next((m for m in members if (m.get("cfp") or {}).get("reg") == reg), None)
+        test_date = (md or {}).get("date_str") or ""
+        if cre and mod and mod < cre:
+            sig("PDF ModDate precedes CreationDate",
+                f"{reg}: Info /ModDate {mod} is earlier than /CreationDate {cre}",
+                "MODERATE - both values read from the same Info dictionary",
+                "clock skew on the generating machine; a converter copying dates between fields; "
+                "a template re-used from an earlier file")
+        if cre and test_date and cre[:10] < test_date:
+            sig("PDF created before the test date it reports",
+                f"{reg}: /CreationDate {cre[:10]} precedes the COA test date {test_date}",
+                "MODERATE - file-level timestamp only, NOT a laboratory event",
+                "the PDF shell/template was created first and populated later; a scanner or portal "
+                "set the creation date; the COA test date was transcribed from a different field")
+        xc, xm = xmp.get("xmp_create_date"), xmp.get("xmp_modify_date")
+        if cre and xc and xc[:10] != cre[:10]:
+            sig("XMP and Info dictionary creation dates disagree",
+                f"{reg}: XMP xmp:CreateDate {xc[:19]} vs Info /CreationDate {cre[:10]}",
+                "LOW-MODERATE - metadata written by different layers of the same tool chain",
+                "normal when a document is exported or re-saved; many tools update one block and "
+                "not the other")
+        if (d.get("incremental_updates") or 0) > 0:
+            sig("PDF contains incremental updates (appended revisions)",
+                f"{reg}: {d['incremental_updates']} appended revision(s) "
+                f"({d.get('startxref_count')} startxref / {d.get('eof_count')} EOF markers)",
+                "MODERATE - structural, read from the raw bytes",
+                "an incremental save is the normal result of annotating, form-filling or signing a "
+                "PDF; it does not imply a changed laboratory result")
+        # V18.7: the byte ranges are now VALIDATED, so this is a determination, not a suspicion.
+        _sg = d.get("signatures") or {}
+        _psm = _sg.get("post_signing_modification")
+        if _psm == "content_appended_after_signed_range":
+            _w = next((x for x in (_sg.get("signatures") or [])
+                       if x.get("unsigned_trailing_bytes")), {})
+            sig("Content present AFTER the signed byte range (determined)",
+                f"{reg}: {_sg.get('determination_basis', '')}",
+                "HIGH - arithmetic over the declared /ByteRange and the actual file length; "
+                + str(_sg.get("cryptographic_digest_check", "")),
+                "an incremental save adds bytes after the signed range, and signing, annotating, "
+                "form-filling or adding a second signature all do exactly that; this is a coverage "
+                "fact, not an indication of improper editing")
+        elif _psm == "undetermined" and _sg.get("signature_count"):
+            sig("Signature present but coverage could not be determined",
+                f"{reg}: {_sg.get('determination_basis', '')}",
+                "LOW - the declared byte ranges do not describe this file's layout",
+                "a damaged or truncated download; a non-standard signature dictionary")
+        for _s1 in (_sg.get("signatures") or []):
+            if _s1.get("digest_match") is False:
+                sig("Signed digest does NOT match the signed byte ranges",
+                    f"{reg}: signature #{_s1['index']} carries messageDigest "
+                    f"{_s1.get('cms_message_digest_hex', '')[:24]}... which does not match a "
+                    f"{_s1.get('digest_algorithm_inferred', '')} digest recomputed over its own "
+                    f"declared ranges",
+                    "HIGH - cryptographic comparison over the preserved original bytes",
+                    "the preserved copy differs from the copy that was signed (re-encoding, "
+                    "re-compression or a proxy rewriting the stream)")
+            if _s1.get("gap_matches_contents") is False:
+                sig("Signature gap does not match its /Contents blob",
+                    f"{reg}: signature #{_s1['index']} declares a {_s1.get('gap_width')}-byte gap "
+                    f"for a {_s1.get('contents_hex_chars')}-character /Contents value",
+                    "MODERATE - structural, from the raw bytes",
+                    "a signer reserving extra space for a larger certificate chain")
+    # SERVER statements vs the document's own timestamps.
+    for reg, d in docs.items():
+        if not d.get("available"):
+            continue
+        _h = d.get("http") or {}
+        _lm = _h.get("http_last_modified")
+        if not _lm:
+            continue
+        _lmd = _http_date_iso(_lm)
+        _cre, _ = _pdf_date_parse((d.get("info") or {}).get("CreationDate"))
+        _mod, _ = _pdf_date_parse((d.get("info") or {}).get("ModDate"))
+        _own = _mod or _cre
+        if _lmd and _own and _lmd[:10] > _own[:10]:
+            sig("Source server reports the document changed after its own PDF timestamp",
+                f"{reg}: HTTP Last-Modified {_lm} is later than the PDF's own "
+                f"{'/ModDate' if _mod else '/CreationDate'} {_own}"
+                + (f"; ETag {_h.get('http_etag')}" if _h.get("http_etag") else ""),
+                "MODERATE - the server's own header, independent of the PDF's internal metadata",
+                "the portal re-exported or re-stored the file without changing its internal "
+                "metadata; a migration or backup restore touching the stored object")
+    # cross-document metadata differences
+    prods = {(d.get("info") or {}).get("Producer") for d in docs.values()
+             if d.get("available") and (d.get("info") or {}).get("Producer")}
+    auths = {(d.get("info") or {}).get("Author") for d in docs.values()
+             if d.get("available") and (d.get("info") or {}).get("Author")}
+    if len(prods) > 1:
+        sig("Related certificates produced by different software",
+            "PDF /Producer differs across the related documents: " + "; ".join(sorted(prods)[:3]),
+            "MODERATE - read from each document's Info dictionary",
+            "a laboratory changing LIMS or export tooling between reports; one copy scanned and "
+            "another exported; portal regeneration")
+    if len(auths) > 1:
+        sig("Related certificates carry different /Author values",
+            "PDF /Author differs: " + "; ".join(sorted(auths)[:3]),
+            "MODERATE - read from each document's Info dictionary",
+            "different analysts or workstations; a template author field left unchanged")
+    avail = [d for d in docs.values() if d.get("available")]
+    bh = {d.get("sha256") for d in avail if d.get("sha256")}
+    ch = {d.get("content_text_sha256") for d in avail if d.get("content_text_sha256")}
+    if len(bh) > 1 and len(ch) == 1:
+        sig("Same certificate content regenerated into a different PDF",
+            "byte hashes differ while the normalized text content hash is identical",
+            "HIGH - both hashes computed from the preserved originals",
+            "portal re-export; re-scan; re-print to PDF. Content is unchanged, so no analytical "
+            "difference exists")
+    return out
+
+
+FORENSIC_QUEUE = os.path.join(OUT_DIR, "COA Forensic Queue.json")
+
+
+# ── V18.7: DIGITAL-SIGNATURE BYTE-RANGE VALIDATION ──────────────────────────────────────────────
+# A PDF signature covers TWO byte spans declared in /ByteRange [a b c d]: raw[a:a+b] and raw[c:c+d].
+# The gap between them (a+b .. c) holds the /Contents hex blob -- the signature itself, which cannot
+# sign its own bytes. Two determinations follow from the arithmetic alone, with no cryptography:
+#
+#   1. COVERAGE.  If c+d is less than the file length, there is content AFTER the signed range.
+#      That content is NOT covered by the signature -- i.e. the file was appended to after signing.
+#      This is the determination the audit asked for, and it is decisive.
+#   2. GAP INTEGRITY.  The gap must contain exactly the /Contents blob. A gap materially wider than
+#      the blob means the declared ranges do not describe this file's actual layout.
+#
+# Incremental signing is normal: with several signatures, EARLIER ones legitimately cover less of the
+# file. The governing question is whether the LAST (widest) signature reaches the end of the file.
+#
+# Cryptographic digest comparison is attempted separately and is clearly labelled when it cannot be
+# performed, because a full CMS/PKCS#7 attribute parser is not installed in this environment.
+_BYTERANGE_RX = re.compile(rb"/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]")
+_CONTENTS_RX = re.compile(rb"/Contents\s*<([0-9A-Fa-f\s]+)>")
+_SUBFILTER_RX = re.compile(rb"/SubFilter\s*/([A-Za-z0-9.\-_]+)")
+_SIG_NAME_RX = re.compile(rb"/Name\s*\(([^)]{0,120})\)")
+_SIG_M_RX = re.compile(rb"/M\s*\(([^)]{0,40})\)")
+_SIG_REASON_RX = re.compile(rb"/Reason\s*\(([^)]{0,160})\)")
+_DOCMDP_RX = re.compile(rb"/DocMDP")
+# messageDigest attribute OID 1.2.840.113549.1.9.4 in DER.
+_OID_MESSAGE_DIGEST = bytes([0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04])
+_SIG_TRAILING_SLACK = 8   # bytes of trailing whitespace/EOL tolerated after the signed range
+
+
+def _der_truncate(b):
+    """Trim a DER object to its declared length, discarding any reserved-space filler after it."""
+    try:
+        if len(b) < 2 or b[0] not in (0x30, 0x31):
+            return b
+        ln = b[1]
+        if ln & 0x80:
+            nb = ln & 0x7F
+            if nb == 0 or len(b) < 2 + nb:
+                return b
+            total = 2 + nb + int.from_bytes(b[2:2 + nb], "big")
+        else:
+            total = 2 + ln
+        return b[:total] if 0 < total <= len(b) else b
+    except Exception:
+        return b
+
+
+def _cms_message_digest(der):
+    """Best-effort extraction of the signed messageDigest attribute from a CMS blob.
+
+    Scans for the messageDigest OID and reads the OCTET STRING inside the following SET. This is a
+    targeted DER walk, not a general CMS parser; it returns None whenever the structure is not
+    recognized rather than guessing."""
+    try:
+        i = der.find(_OID_MESSAGE_DIGEST)
+        if i < 0:
+            return None
+        j = i + len(_OID_MESSAGE_DIGEST)
+        if j >= len(der) or der[j] != 0x31:        # SET OF
+            return None
+        j += 1
+        if der[j] & 0x80:                           # long-form length
+            j += 1 + (der[j] & 0x7F)
+        else:
+            j += 1
+        if j >= len(der) or der[j] != 0x04:        # OCTET STRING
+            return None
+        j += 1
+        ln = der[j]
+        if ln & 0x80:
+            nb = ln & 0x7F
+            ln = int.from_bytes(der[j + 1:j + 1 + nb], "big")
+            j += 1 + nb
+        else:
+            j += 1
+        dg = der[j:j + ln]
+        return dg if len(dg) == ln and ln in (16, 20, 28, 32, 48, 64) else None
+    except Exception:
+        return None
+
+
+def _signer_certificates(der):
+    """Signer certificate summaries from a CMS blob, via `cryptography` when available."""
+    out = []
+    try:
+        from cryptography.hazmat.primitives.serialization import pkcs7 as _p7
+        for c in (_p7.load_der_pkcs7_certificates(der) or []):
+            try:
+                out.append({
+                    "subject": c.subject.rfc4514_string()[:200],
+                    "issuer": c.issuer.rfc4514_string()[:200],
+                    "serial": str(c.serial_number),
+                    "not_valid_before": c.not_valid_before_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    "not_valid_after": c.not_valid_after_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                })
+            except Exception:
+                continue
+    except Exception:
+        return out
+    return out
+
+
+def _http_meta_from_response(r, method):
+    """Normalized HTTP source metadata, recording explicitly whether the server supplied VERSION
+    VALIDATORS (Last-Modified / ETag).
+
+    MEASURED on the CT eLicense portal 2026-10-20: it returns NEITHER header. The document endpoint
+    (ViewPublicLookupDocument.aspx) is a dynamic handler that streams the file with
+    `Cache-Control: private,no-store,must-revalidate` and `Transfer-Encoding: chunked`, so there is
+    no Content-Length either. The absence is a property of the SOURCE, not a gap in extraction, and
+    it is recorded as such so a blank field is never left unexplained. Consequence: the SHA-256 of
+    the preserved bytes is the only version identifier available for this source, which is precisely
+    why originals are preserved hash-addressed."""
+    h = (r.headers or {}) if r is not None else {}
+    lm = h.get("Last-Modified") or ""
+    et = (h.get("ETag") or "").strip('"')
+    meta = {"http_status": getattr(r, "status_code", ""),
+            "http_method": method,
+            "http_last_modified": lm,
+            "http_etag": et,
+            "http_content_length": h.get("Content-Length") or "",
+            "http_content_type": h.get("Content-Type") or "",
+            "http_content_disposition": h.get("Content-Disposition") or "",
+            "http_cache_control": h.get("Cache-Control") or "",
+            "http_date": h.get("Date") or "",
+            "http_server": h.get("Server") or "",
+            "http_transfer_encoding": h.get("Transfer-Encoding") or "",
+            "http_final_url": str(getattr(r, "url", ""))[:400],
+            "http_redirected": bool(getattr(r, "history", None)),
+            "http_validators_present": bool(lm or et),
+            "http_fetched_at_utc": datetime.datetime.now(
+                datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}
+    if not meta["http_validators_present"]:
+        meta["http_validator_note"] = (
+            "the source server supplied neither Last-Modified nor ETag for this document, so it "
+            "offers no version validator; document versions are therefore distinguished by the "
+            "SHA-256 of the preserved bytes")
+    return meta
+
+
+def _http_date_iso(v):
+    """RFC 7231 HTTP-date -> 'YYYY-MM-DD HH:MM:SS' (UTC), or None. Original string is preserved
+    separately; this is only for ordering events on a timeline."""
+    t = str(v or "").strip()
+    if not t:
+        return None
+    for fmt in ("%a, %d %b %Y %H:%M:%S %Z", "%A, %d-%b-%y %H:%M:%S %Z",
+                "%a %b %d %H:%M:%S %Y"):
+        try:
+            return datetime.datetime.strptime(t, fmt).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            continue
+    return None
+
+
+def validate_pdf_signatures(raw):
+    """Validate every signature's /ByteRange against the actual file bytes.
+
+    Returns a dict whose `post_signing_modification` is one of:
+      "no_signature_present"                      -- nothing to validate
+      "none_detected"                             -- the widest signature reaches end of file
+      "content_appended_after_signed_range"       -- DETERMINED: unsigned bytes follow the signature
+      "undetermined"                              -- ranges unparseable or inconsistent
+    Every verdict carries the arithmetic it rests on."""
+    import hashlib
+    res = {"signature_count": 0, "signatures": [],
+           "post_signing_modification": "no_signature_present",
+           "determination_basis": "no /ByteRange entry found in the document",
+           "cryptographic_digest_check": "not applicable - no signature present",
+           "file_bytes": len(raw or b"")}
+    if not raw:
+        res["determination_basis"] = "no document bytes available"
+        return res
+    flen = len(raw)
+    brs = list(_BYTERANGE_RX.finditer(raw))
+    if not brs:
+        if re.search(rb"/Type\s*/Sig|/SubFilter\s*/adbe|/ETSI\.CAdES", raw):
+            res["post_signing_modification"] = "undetermined"
+            res["determination_basis"] = ("signature markers are present but no parseable "
+                                          "/ByteRange array was found, so coverage cannot be computed")
+        return res
+    res["signature_count"] = len(brs)
+    widest_end = -1
+    any_undetermined = False
+    for idx, m in enumerate(brs, 1):
+        a, b, c, d = (int(m.group(i)) for i in (1, 2, 3, 4))
+        signed_end = c + d
+        gap_start, gap_end = a + b, c
+        window = raw[max(0, m.start() - 3000): min(flen, m.end() + 6000)]
+        # The signature blob occupies exactly the gap between the two signed spans. Read it from
+        # those offsets so a large CMS value is never truncated by a search window.
+        hexlen, contents_der = None, None
+        if 0 <= gap_start < gap_end <= flen:
+            blob = raw[gap_start:gap_end]
+            hx = re.sub(rb"[^0-9A-Fa-f]", b"", blob)
+            if hx:
+                hexlen = len(hx)
+                try:
+                    if len(hx) % 2:
+                        hx = hx[:-1]
+                    contents_der = _der_truncate(bytes.fromhex(hx.decode("ascii")))
+                except Exception:
+                    contents_der = None
+        if hexlen is None:                      # fall back to a literal /Contents lookup
+            cm = _CONTENTS_RX.search(window)
+            if cm:
+                hx = re.sub(rb"[^0-9A-Fa-f]", b"", cm.group(1))
+                hexlen = len(hx)
+                try:
+                    if len(hx) % 2:
+                        hx = hx[:-1]
+                    contents_der = _der_truncate(bytes.fromhex(hx.decode("ascii")))
+                except Exception:
+                    contents_der = None
+        sf = _SUBFILTER_RX.search(window)
+        nm = _SIG_NAME_RX.search(window)
+        mt = _SIG_M_RX.search(window)
+        rs = _SIG_REASON_RX.search(window)
+        # ---- structural checks ----
+        ranges_sane = (0 <= a <= flen and b >= 0 and c >= gap_start and signed_end <= flen
+                       and gap_end >= gap_start)
+        trailing = flen - signed_end
+        covers_whole = ranges_sane and trailing <= _SIG_TRAILING_SLACK
+        gap_width = gap_end - gap_start
+        # the gap holds "<" + hex + ">" ; allow a little padding the signer may reserve
+        gap_ok = (hexlen is not None and gap_width >= hexlen + 2
+                  and gap_width - (hexlen + 2) <= 4096) if hexlen else None
+        sig = {"index": idx, "byte_range": [a, b, c, d],
+               "signed_bytes": b + d, "signed_end_offset": signed_end,
+               "file_bytes": flen, "unsigned_trailing_bytes": max(0, trailing),
+               "covers_whole_file": bool(covers_whole),
+               "ranges_structurally_sane": bool(ranges_sane),
+               "gap_start": gap_start, "gap_end": gap_end, "gap_width": gap_width,
+               "contents_hex_chars": hexlen, "gap_matches_contents": gap_ok,
+               "subfilter": (sf.group(1).decode("ascii", "replace") if sf else None),
+               "signer_name": (nm.group(1).decode("utf-8", "replace") if nm else None),
+               "signing_time_raw": (mt.group(1).decode("ascii", "replace") if mt else None),
+               "reason": (rs.group(1).decode("utf-8", "replace") if rs else None),
+               "certification_docmdp": bool(_DOCMDP_RX.search(window)),
+               "certificates": [], "computed_digest_sha256": None,
+               "cms_message_digest_hex": None, "digest_match": None}
+        if not ranges_sane:
+            any_undetermined = True
+        else:
+            # digest over EXACTLY the signed spans, which is what a verifier hashes
+            try:
+                h256 = hashlib.sha256()
+                h256.update(raw[a:a + b]); h256.update(raw[c:c + d])
+                sig["computed_digest_sha256"] = h256.hexdigest()
+                if contents_der:
+                    md = _cms_message_digest(contents_der)
+                    if md:
+                        sig["cms_message_digest_hex"] = md.hex()
+                        alg = {16: "md5", 20: "sha1", 28: "sha224", 32: "sha256",
+                               48: "sha384", 64: "sha512"}[len(md)]
+                        hh = hashlib.new(alg)
+                        hh.update(raw[a:a + b]); hh.update(raw[c:c + d])
+                        sig["digest_algorithm_inferred"] = alg
+                        sig["digest_match"] = (hh.hexdigest() == md.hex())
+                    sig["certificates"] = _signer_certificates(contents_der)
+            except Exception:
+                pass
+        widest_end = max(widest_end, signed_end)
+        res["signatures"].append(sig)
+    # ---- overall determination, from the WIDEST signature ----
+    trailing = flen - widest_end
+    if any_undetermined and widest_end < 0:
+        res["post_signing_modification"] = "undetermined"
+        res["determination_basis"] = "no /ByteRange array described this file's byte layout"
+    elif trailing > _SIG_TRAILING_SLACK:
+        res["post_signing_modification"] = "content_appended_after_signed_range"
+        res["determination_basis"] = (
+            f"the widest signature covers bytes 0..{widest_end:,} but the file is {flen:,} bytes, "
+            f"leaving {trailing:,} byte(s) AFTER the signed range. Those bytes are not covered by "
+            f"any signature. An incremental save (adding an annotation, a form value or a second "
+            f"signature) produces exactly this, so it is NOT by itself evidence of wrongdoing.")
+    else:
+        res["post_signing_modification"] = "none_detected"
+        res["determination_basis"] = (
+            f"the widest signature covers bytes 0..{widest_end:,} of a {flen:,}-byte file "
+            f"({trailing} trailing byte(s), within the {_SIG_TRAILING_SLACK}-byte whitespace "
+            f"tolerance), so no content falls outside the signed range")
+    dm = [s2.get("digest_match") for s2 in res["signatures"] if s2.get("digest_match") is not None]
+    if dm:
+        res["cryptographic_digest_check"] = (
+            "PASS - the CMS signed messageDigest matches a digest recomputed over the signed byte "
+            "ranges" if all(dm) else
+            "MISMATCH - a CMS signed messageDigest does NOT match the digest recomputed over the "
+            "signed byte ranges; the signed content does not correspond to these bytes")
+    elif res["signature_count"]:
+        res["cryptographic_digest_check"] = (
+            "NOT PERFORMED - the signed messageDigest attribute could not be read from the CMS blob "
+            "(no full CMS/PKCS#7 attribute parser is installed). Byte-range COVERAGE above is "
+            "structural and does not depend on this check.")
+    return res
+
+
+def _fetch_pdf_bytes(url, session):
+    """Targeted single-document fetch for a conflict candidate whose bytes are no longer on disk.
+
+    Returns (raw_bytes_or_None, http_meta). The HTTP response metadata is part of the forensic
+    record: `Last-Modified` is the SERVER's statement about when the document last changed, and
+    `ETag` is its version identifier -- both are independent of anything inside the PDF, so a
+    server Last-Modified that post-dates the PDF's own /ModDate indicates the document was
+    regenerated or replaced server-side. These are SOURCE metadata, not laboratory events.
+    Used ONLY for flagged candidates, never for bulk scanning."""
+    meta = {}
+    if not url or session is None:
+        return (None, meta)
+    try:
+        r = session.get(url, headers={"Referer": getattr(v4, "PORTAL_REFERER", "")},
+                        timeout=90, allow_redirects=True)
+        meta = _http_meta_from_response(r, "GET")
+        r.raise_for_status()
+        raw = r.content if (r.content and b"%PDF" in r.content[:2048]) else None
+        return (raw, meta)
+    except Exception as e:
+        meta.setdefault("http_error", type(e).__name__)
+        return (None, meta)
+
+
+def _head_http_meta(url, session):
+    """Capture the SERVER's metadata for an ALREADY-PRESERVED document without downloading it again.
+
+    A document preserved by an earlier run carries no HTTP block, and re-downloading it only to read
+    two headers would be wasteful. A HEAD request (falling back to a ranged GET for servers that
+    reject HEAD) obtains Last-Modified and ETag at negligible cost. These are the server's own
+    statements about the stored object -- never laboratory events."""
+    if not url or session is None:
+        return {}
+    hdrs = {"Referer": getattr(v4, "PORTAL_REFERER", "")}
+    for attempt in ("head", "range"):
+        try:
+            if attempt == "head":
+                r = session.head(url, headers=hdrs, timeout=45, allow_redirects=True)
+            else:
+                r = session.get(url, headers=dict(hdrs, Range="bytes=0-0"), timeout=45,
+                                allow_redirects=True, stream=True)
+                r.close()
+            if r.status_code >= 400 and attempt == "head":
+                continue
+            # Return whatever the server gave, including the explicit record that it supplied no
+            # version validators. Discarding that would leave the blank unexplained.
+            return _http_meta_from_response(r, attempt.upper())
+        except Exception:
+            continue
+    return {}
+
+
+def build_conflict_forensics(cases, session=None, allow_network=True, max_cases=60):
+    """EVENT-TRIGGERED forensic enrichment of already-detected conflict cases.
+
+    Runs ONLY on cases the lightweight fingerprint/conflict engine already flagged -- never over
+    every COA. For each candidate member it (1) locates the original PDF in the preservation store
+    or the scan cache, (2) RE-FETCHES it when missing and the network is permitted, (3) preserves
+    the bytes hash-addressed without overwriting any earlier version, (4) extracts deep metadata
+    with hash-keyed reuse, and (5) builds four SEPARATE timelines.
+
+    A cap never silently hides work: everything beyond it is written to a persistent queue and the
+    pending total is reported."""
+    store = _load_forensic_store()
+    manifest = _load_forensic_manifest()
+    out = []
+    stats = {"cases_total": len(cases), "cases_examined": 0, "docs_examined": 0,
+             "docs_available": 0, "docs_missing": 0, "docs_refetched": 0,
+             "docs_preserved_new": 0, "reused_from_store": 0, "cap": max_cases,
+             "metadata_fields_extracted": 0, "anomaly_signals": 0,
+             "unresolved_cases": 0, "status_reversals": 0, "identity_mismatches": 0,
+             "http_last_modified_captured": 0, "http_etag_captured": 0, "http_backfilled": 0,
+             "http_source_offers_no_validator": 0,
+             "signed_documents": 0, "post_signing_modification_detected": 0}
+
+    def _pri(c):
+        return (_CHANGE_RANK.get(c.get("change_class"), 0),
+                1 if c.get("fail_then_pass") else 0,
+                _SEV_RANK.get(c.get("severity", ""), 0))
+    ordered = sorted(cases, key=_pri, reverse=True)
+    todo, deferred = ordered[:max_cases], ordered[max_cases:]
+    for case in todo:
+        members = case.get("members") or []
+        docs, events = {}, []
+        for m in members:
+            cfp = m.get("cfp") or {}
+            reg = cfp.get("reg") or ""
+            url = m.get("coa_url") or cfp.get("report_url") or ""
+            if not reg or reg in docs:
+                continue
+            stats["docs_examined"] += 1
+            # 1-2) preserve from whatever bytes already exist locally
+            cached = os.path.join(CACHE_DIR, f"{reg}.pdf")
+            had = any(v.get("sha256") for v in ((manifest.get(reg) or {}).get("versions") or []))
+            kept_path = None
+            # Any already-preserved version is usable immediately (offline forensics).
+            for v in ((manifest.get(reg) or {}).get("versions") or []):
+                cand = os.path.join(FORENSIC_ORIGINALS_DIR, v.get("stored_file") or "")
+                if os.path.exists(cand):
+                    kept_path = cand
+                    break
+            if kept_path is None and os.path.exists(cached):
+                sha, kept_path = preserve_original_pdf(reg, src_path=cached, source_url=url,
+                                                       manifest=manifest,
+                                                       lot_sample=cfp.get("shared_id", ""))
+                if sha and not had:
+                    stats["docs_preserved_new"] += 1
+            # 3) targeted re-fetch when nothing is preserved anywhere
+            if kept_path is None and allow_network:
+                raw, _http = _fetch_pdf_bytes(url, session)
+                if raw:
+                    stats["docs_refetched"] += 1
+                    if _http.get("http_last_modified"):
+                        stats["http_last_modified_captured"] += 1
+                    if _http.get("http_etag"):
+                        stats["http_etag_captured"] += 1
+                    sha, kept_path = preserve_original_pdf(reg, raw=raw, source_url=url,
+                                                           manifest=manifest,
+                                                           lot_sample=cfp.get("shared_id", ""),
+                                                           http_meta=_http)
+                    if sha:
+                        stats["docs_preserved_new"] += 1
+            # Backfill server metadata for originals preserved by an earlier run (no re-download).
+            if kept_path and allow_network:
+                _vers = (manifest.get(reg) or {}).get("versions") or []
+                _cur = next((v for v in _vers
+                             if os.path.basename(kept_path) == v.get("stored_file")), None)
+                if _cur is not None and not _cur.get("http"):
+                    _hm = _head_http_meta(url, session)
+                    if _hm:
+                        _cur["http"] = {k: v for k, v in _hm.items() if v not in (None, "")}
+                        stats["http_backfilled"] += 1
+                        if _hm.get("http_last_modified"):
+                            stats["http_last_modified_captured"] += 1
+                        if _hm.get("http_etag"):
+                            stats["http_etag_captured"] += 1
+                        if not _hm.get("http_validators_present"):
+                            stats["http_source_offers_no_validator"] += 1
+                        _save_forensic_manifest(manifest)   # visible to the extractor below
+            d = extract_pdf_forensics(reg, store, raw_path=kept_path, source_url=url)
+            docs[reg] = d
+            if d.get("reused_from_store"):
+                stats["reused_from_store"] += 1
+            stats["docs_available" if d.get("available") else "docs_missing"] += 1
+            stats["metadata_fields_extracted"] += len(d.get("info") or {}) + len(d.get("xmp") or {})
+            # ---- FOUR SEPARATE TIMELINES ----
+            if m.get("date_str"):
+                events.append({"when": m["date_str"], "track": "LABORATORY",
+                               "kind": "COA test date",
+                               "detail": (f"{m.get('lab', '?')}: {case.get('analyte', '?')} = "
+                                          f"{m.get('raw', m.get('value'))} "
+                                          f"[{(m.get('status') or '').upper() or 'n/a'}]"),
+                               "reg": reg, "source": "COA document text"})
+            ad = cfp.get("approval_date") or ""
+            if ad:
+                events.append({"when": str(ad)[:10], "track": "REGISTRY",
+                               "kind": "registry approval date", "detail": f"{reg}: {ad}",
+                               "reg": reg, "source": "CT Brand Registry"})
+            info, xmp = (d.get("info") or {}), (d.get("xmp") or {})
+            for k, kind in (("CreationDate", "PDF /CreationDate"), ("ModDate", "PDF /ModDate")):
+                iso, tz = _pdf_date_parse(info.get(k))
+                if iso:
+                    events.append({"when": iso[:10], "track": "PDF METADATA", "kind": kind,
+                                   "detail": (f"{reg}: {iso}{(' ' + tz) if tz else ''}"
+                                              + (f" - producer {info['Producer']}" if info.get("Producer") else "")
+                                              + " (FILE-level timestamp, NOT a laboratory revision date)"),
+                                   "reg": reg, "source": "PDF Info dictionary"})
+            for xk, kind in (("xmp_create_date", "XMP xmp:CreateDate"),
+                             ("xmp_modify_date", "XMP xmp:ModifyDate"),
+                             ("xmp_metadata_date", "XMP xmp:MetadataDate")):
+                if xmp.get(xk):
+                    events.append({"when": str(xmp[xk])[:10], "track": "PDF METADATA", "kind": kind,
+                                   "detail": (f"{reg}: {xmp[xk]}"
+                                              + (f" - tool {xmp['xmp_creator_tool']}" if xmp.get("xmp_creator_tool") else "")
+                                              + " (FILE-level timestamp, NOT a laboratory event)"),
+                                   "reg": reg, "source": "XMP packet"})
+            _h = d.get("http") or {}
+            if _h.get("http_last_modified"):
+                _lmi = _http_date_iso(_h["http_last_modified"])
+                if _lmi:
+                    events.append({"when": _lmi[:10], "track": "SOURCE SERVER",
+                                   "kind": "HTTP Last-Modified",
+                                   "detail": (f"{reg}: {_h['http_last_modified']}"
+                                              + (f" - ETag {_h.get('http_etag')}" if _h.get("http_etag") else "")
+                                              + " (the SERVER's statement about the stored file, "
+                                                "not a laboratory event)"),
+                                   "reg": reg, "source": "HTTP response header"})
+            if (d.get("signatures") or {}).get("signature_count"):
+                stats["signed_documents"] += 1
+                if d.get("post_signing_modification") == "content_appended_after_signed_range":
+                    stats["post_signing_modification_detected"] += 1
+            if d.get("acquired_at_local"):
+                events.append({"when": d["acquired_at_local"][:10], "track": "ACQUISITION",
+                               "kind": "CannaScope obtained this document",
+                               "detail": (f"{reg}: {d['acquired_at_local']} local - "
+                                          f"sha256 {d.get('sha256_short')} "
+                                          "(our retrieval timestamp, not the laboratory's)"),
+                               "reg": reg, "source": "CannaScope preservation store"})
+        labels, conf, unexplained = classify_conflict_forensics(case, docs)
+        signals = forensic_anomaly_signals(case, docs)
+        stats["anomaly_signals"] += len(signals)
+        if any(l.startswith("Insufficient evidence") for l in labels):
+            stats["unresolved_cases"] += 1
+        if case.get("fail_then_pass") or "Earlier PASS -> later FAIL" in labels:
+            stats["status_reversals"] += 1
+        if case.get("identity_verdict") == "lot_contradicted":
+            stats["identity_mismatches"] += 1
+        hashes = {r: (d.get("sha256_short") or "") for r, d in docs.items() if d.get("available")}
+        byh = {}
+        for r, d in docs.items():
+            if d.get("available") and d.get("sha256"):
+                byh.setdefault(d["sha256"], []).append(r)
+        ch = {d.get("content_text_sha256") for d in docs.values()
+              if d.get("available") and d.get("content_text_sha256")}
+        out.append({"case": case, "docs": docs, "labels": labels, "confidence": conf,
+                    "unexplained": unexplained, "signals": signals,
+                    "duplicate_doc_sets": [sorted(v) for v in byh.values() if len(v) > 1],
+                    "events": sorted(events, key=lambda e: (e["when"], e["track"], e["kind"])),
+                    "hashes": hashes,
+                    "hash_identical": (len(set(hashes.values())) == 1 and len(hashes) > 1),
+                    "content_identical": (len(ch) == 1 and len(hashes) > 1),
+                    "docs_preserved": sum(1 for d in docs.values() if d.get("available")),
+                    "docs_total": len(docs)})
+        stats["cases_examined"] += 1
+    _save_forensic_store(store)
+    _save_forensic_manifest(manifest)
+    # Persistent queue: a cap must never hide qualifying conflicts.
+    try:
+        q = [{"product": c.get("product", ""), "analyte": c.get("analyte", ""),
+              "severity": c.get("severity", ""), "change_class": c.get("change_class", ""),
+              "identity_verdict": c.get("identity_verdict", ""),
+              "regs": sorted({(m.get("cfp") or {}).get("reg", "")
+                              for m in (c.get("members") or [])})}
+             for c in deferred]
+        with open(FORENSIC_QUEUE, "w", encoding="utf-8") as f:
+            json.dump({"written_at": _now_str(), "pending": len(q), "queue": q}, f, indent=1)
+    except Exception:
+        pass
+    stats["pending_queued"] = len(deferred)
+    stats["store_entries"] = len(store)
+    stats["manifest_registrations"] = len(manifest)
+    stats["manifest_versions"] = sum(len(v.get("versions") or []) for v in manifest.values())
+    return out, stats
 
 
 def detect_coa_conflicts(fingerprints, watch):
@@ -10543,6 +13720,9 @@ def detect_coa_conflicts(fingerprints, watch):
         intl = c.get("internal")
         if intl and (intl.get("multi_lab") or (intl.get("safe_fail") and intl.get("has_pass"))):
             findings.append(_internal_finding(c, watch))
+    # V18.6: validate that each cross-record group really is ONE physical lot before any of its
+    # differences are presented as a changed result.
+    findings = _apply_identity_coherence(findings)
     # PRIORITIZE BY WHAT CHANGED (what a reviewer wants first): compliance-outcome changes, then
     # changed analytical results (largest change first), then metadata-only differences last. Severity
     # and earlier-fail-then-later-pass remain tie-breakers within each change class.
@@ -10553,6 +13733,104 @@ def detect_coa_conflicts(fingerprints, watch):
         _SEV_RANK.get(f["severity"], 0),
         f.get("fail_then_pass", False),
     ), reverse=True)
+    return findings
+
+
+# ── V18.6: IDENTITY COHERENCE ───────────────────────────────────────────────────────────────────
+# DEMONSTRATED DEFECT. `_strong_ids()` drops the field label and unions every id, so a LABORATORY
+# WORK-ORDER number can masquerade as a physical-lot identifier. Analytics Labs sample ids normally
+# read YYMMANSCTnnnn-nnnn (17 normalized chars; 6,466 in the store) but 456 are stored as the
+# ORDER PREFIX only (13 chars, e.g. 2501ANSCT0003), which is shared by every sample in that order.
+# Union-find therefore merged unrelated lots. Measured over the historical store: of 108 cross-record
+# cases, 40 (37%) joined records whose LOT/BioTrack ids DIFFER and whose only shared id is a
+# SAMPLE/ORDER id. The reference case: MMBR.0025742 "Super Buff Cherry" (lot 3343616796812789) and
+# MMBR.0025734 "Drip Station" (lot 912197745592243) -- different strains, different lots, different
+# BioTrack ids -- were compared as one lot purely because both carried sample 2501ANSCT0003, and
+# their yeast & mold values (2,450 vs 100 CFU/g) were reported as a changed result on one lot.
+# RULE: a shared SAMPLE/ORDER id can never establish lot identity when the LOT-class ids present on
+# the records disagree. Such a pairing is reclassified as an identity-matching observation, NOT a
+# changed result -- and it is surfaced, never silently dropped.
+_LOT_CLASS_FIELDS = ("lot", "batch", "biotrack")
+_ORDER_CLASS_FIELDS = ("sample", "product_code", "coa_number")
+
+
+def _labeled_ids(cfp):
+    """Labeled ids for a fingerprint. Backfills legacy store rows from the `shared_id` label text."""
+    got = (cfp or {}).get("ids_labeled")
+    if isinstance(got, dict) and got:
+        return {k: v for k, v in got.items() if v}
+    out = {}
+    for part in str((cfp or {}).get("shared_id") or "").split(";"):
+        m = re.match(r"\s*(Lot|Batch|BioTrack|Sample|Product code|COA)\s+(.+)$", part.strip(), re.I)
+        if m:
+            lbl = m.group(1).lower().replace(" ", "_")
+            lbl = {"product_code": "product_code", "biotrack": "biotrack", "coa": "coa_number"}.get(lbl, lbl)
+            v = _norm_id(m.group(2))
+            if len(v) >= 4:
+                out[lbl] = v
+    return out
+
+
+def identity_coherence(members):
+    """Is a candidate group credibly ONE physical lot? Returns (verdict, reason).
+
+    verdict: "lot_confirmed"      -- a LOT-class id is shared across the members
+             "lot_contradicted"   -- LOT-class ids are present on 2+ members and DISJOINT, while the
+                                     only shared id is a SAMPLE/ORDER id
+             "order_id_only"      -- only a SAMPLE/ORDER id is shared and no LOT-class id is present
+                                     on 2+ members to corroborate or contradict it
+             "insufficient"       -- not enough labeled ids to judge"""
+    per = [_labeled_ids(m.get("cfp")) for m in (members or [])]
+    per = [p for p in per if p]
+    if len(per) < 2:
+        return ("insufficient", "fewer than two records carry labeled identifiers")
+    lot_sets = [{v for k, v in p.items() if k in _LOT_CLASS_FIELDS} for p in per]
+    lot_sets = [x for x in lot_sets if x]
+    ord_sets = [{v for k, v in p.items() if k in _ORDER_CLASS_FIELDS} for p in per]
+    ord_sets = [x for x in ord_sets if x]
+    shared_lot = set.intersection(*lot_sets) if len(lot_sets) >= 2 else set()
+    shared_ord = set.intersection(*ord_sets) if len(ord_sets) >= 2 else set()
+    if shared_lot:
+        return ("lot_confirmed", f"shared lot/batch/BioTrack identifier {sorted(shared_lot)[0]}")
+    if len(lot_sets) >= 2 and not shared_lot:
+        if shared_ord:
+            allk = sorted({v for x in lot_sets for v in x})
+            return ("lot_contradicted",
+                    f"lot/batch/BioTrack identifiers DIFFER ({', '.join(allk[:4])}) while the only "
+                    f"shared identifier is the laboratory order/sample number "
+                    f"{sorted(shared_ord)[0]} — these are different physical lots")
+        return ("lot_contradicted", "lot/batch/BioTrack identifiers differ and no identifier is shared")
+    if shared_ord:
+        return ("order_id_only",
+                f"only the laboratory order/sample number {sorted(shared_ord)[0]} is shared; no "
+                "lot/batch/BioTrack identifier is available to corroborate that these are the same "
+                "physical lot")
+    return ("insufficient", "no shared labeled identifier could be compared")
+
+
+def _apply_identity_coherence(findings):
+    """Reclassify cross-record cases whose shared identity is contradicted or uncorroborated.
+    Nothing is dropped: the pairing is surfaced as an identity-matching observation instead."""
+    for f in findings:
+        if f.get("kind") != "cross-record":
+            continue
+        verdict, reason = identity_coherence(f.get("members") or [])
+        f["identity_verdict"] = verdict
+        f["identity_reason"] = reason
+        if verdict == "lot_contradicted":
+            f["change_class"] = "identity_mismatch"
+            f["change_substantial"] = False
+            f["change_size"] = 0.0
+            f["change_label"] = "Identity matching error — not the same physical lot"
+            f["relationship"] = "Potential parser or identity-matching error"
+            f["fail_then_pass"] = False
+            f["severity"] = "Low"
+            f["timeline"] = ("These records were joined by a shared laboratory order/sample number, "
+                             "but their lot identifiers differ, so they are NOT the same physical "
+                             "lot and their results are not comparable. " + reason + ".")
+        elif verdict == "order_id_only":
+            f["change_label"] = (f.get("change_label") or "") +                 " — lot identity NOT corroborated (order/sample number only)"
+            f["timeline"] = (f.get("timeline") or "") + " " + reason + "."
     return findings
 
 
@@ -12679,6 +15957,18 @@ def main():
         print("  FAIL – DATE INTEGRITY ERROR — report NOT generated.")
         print("=" * 74)
         sys.exit(2)
+    # V18.5/18.6 — EVENT-TRIGGERED document forensics. Runs ONLY on the conflict cases the detector
+    # already flagged for THIS window; never over every COA. Hash-keyed reuse means an unchanged PDF
+    # is never re-parsed. A TARGETED re-fetch recovers candidate documents the scan already pruned
+    # (that pruning is why V18.5.1 reported 2 examined cases and 0 preserved documents).
+    coa_forensics, forensic_stats = build_conflict_forensics(
+        coa_conflicts, session=session, allow_network=(not args.offline))
+    forensic_stats["cross_run_cases_outside_window"] = max(
+        0, len(_coa_conflicts_all) - len(coa_conflicts))
+    forensic_stats["fingerprints_searched"] = len(conflict_store)
+    src_metrics["forensic_cases_examined"] = forensic_stats["cases_examined"]
+    src_metrics["forensic_docs_preserved"] = forensic_stats["docs_available"]
+    src_metrics["forensic_docs_missing"] = forensic_stats["docs_missing"]
     src_metrics["conflict_fingerprints_in_store"] = len(conflict_store)
     src_metrics["conflict_fingerprints_added_this_run"] = cfp_new
     src_metrics["coa_conflict_records"] = len(coa_conflicts)                          # PUBLISHED (in-window)
@@ -12820,6 +16110,21 @@ def main():
     # infused flower products, and vapes/concentrates/extracts (never combined).
     thc_flower, infused_potency, extract_potency = [], [], []
     potency_typemismatch = []   # ITEM 1 / B-2: flower-classified rows with >45% Total Cannabinoids
+    # V18.1 RECONCILIATION BUCKETS -- every >35% (and <=45%) flower-classified row lands in exactly
+    # ONE of: thc_flower (registration-consistency lead) | potency_medical_only_flower | potency_typeconflict.
+    # V18.2 (verified against DCP primary notices -- see 01_LEGAL_RESEARCH_LOG.md):
+    # Flower above the adult-use Total-THC cap is RESTRICTED TO MEDICAL PATIENTS and is registered
+    # with DCP as "medical only". DCP Notice 2025-10-09 ("Updating Product Registrations for 30-35%
+    # Flower and 60-70% Concentrates") describes products "registered with the Department as
+    # 'medical only' prior to October 1st but [that] are now permitted for sale in the Adult Use
+    # market" -- i.e. the medical-only registration TRACKS the cap, and when the cap rose those
+    # products had to be re-registered dual-market with the medical symbol stickered over. DCP Notice
+    # 2026-09-29 (BioTrack update) confirms licensees "remain responsible for ensuring compliance
+    # with all laws and regulations restricting certain products and POTENCIES TO MEDICAL PATIENTS,
+    # as well as ensuring all products registered with the Department as 'medical-only' are sold as
+    # such." So a >35% flower COA is NOT an adult-use violation -- it identifies MEDICAL-ONLY product.
+    potency_medical_only_flower = []  # >35% flower REGISTERED medical-only -> lawful, consistent
+    potency_typeconflict = []         # official form says flower, name says otherwise -> HELD
     for p in pub:
         rv = thc_review_value(p)
         if not rv or rv[1] <= THC_REVIEW_PCT:
@@ -12827,7 +16132,15 @@ def main():
         cat = product_category(p)
         if cat == "flower":
             if rv[1] <= FLOWER_CANN_MAX:
-                thc_flower.append((p, rv[0], rv[1]))
+                if market_status(p) == MARKET_STATUS_MEDICAL_ONLY:
+                    # Registration restricts it to medical patients, exactly as the potency rule
+                    # requires. Lawful; reported for transparency, NEVER as a violation.
+                    potency_medical_only_flower.append((p, rv[0], rv[1], market_status(p)))
+                else:
+                    # Above the adult-use cap, but the registration does NOT restrict it to medical
+                    # patients (dual-market / Legacy / absent). That is a REGISTRATION-CONSISTENCY
+                    # review lead, not a consumer-safety finding and not proof of an unlawful sale.
+                    thc_flower.append((p, rv[0], rv[1]))
             # >45% on flower is routed to Section C below (computed over the SAME population as the
             # Top-100 flower table so the two can never disagree — see B-2 fix).
         elif cat == "infused":
@@ -12847,9 +16160,24 @@ def main():
         if rv and rv[1] is not None and rv[1] > FLOWER_CANN_MAX and id(p) not in _seen_tm:
             _seen_tm.add(id(p))
             potency_typemismatch.append((p, rv[1], v5.suspected_nonflower_type(p)))
+    # V18.3: the PRODUCT-TYPE REVIEW QUEUE. A record whose tentative ordinary-flower classification
+    # is contradicted by other evidence (name indicates vape/concentrate/infused, or the registry
+    # itself reports SOLVENTS USED = Yes on a flower dosage form) is HELD -- it never enters flower
+    # plausibility/cap logic and is never ranked among verified ordinary flower. Computed over
+    # all_results so the queue is complete regardless of potency or publication status.
+    _seen_tcf = set()
+    for p in all_results:
+        if not is_type_conflict_held(p):
+            continue
+        rv = thc_review_value(p)
+        if rv and rv[1] is not None and id(p) not in _seen_tcf:
+            _seen_tcf.add(id(p))
+            potency_typeconflict.append((p, rv[0], rv[1]))
     potency_typemismatch.sort(key=lambda t: t[1], reverse=True)
     implausible_flower = len(potency_typemismatch)
     thc_flower.sort(key=lambda t: t[2], reverse=True)
+    potency_medical_only_flower.sort(key=lambda t: t[2], reverse=True)
+    potency_typeconflict.sort(key=lambda t: t[2], reverse=True)
     infused_potency.sort(key=lambda t: t[2], reverse=True)
     extract_potency.sort(key=lambda t: t[2], reverse=True)
 
@@ -12966,6 +16294,43 @@ def main():
     # zero-result + self-audit
     compliance_flags = compliance_flag_rows(pub, watch)
     ombudsman = ombudsman_rows(pub)
+
+    # ══ V18.8 PRE-PUBLICATION INTEGRITY GATE ═══════════════════════════════════════════════════
+    # Critical contradictions must BLOCK publication rather than ship. Each check names the record
+    # so a failure is actionable. Machine-readable results also go to the debug log.
+    _integrity = []
+    _omb_all = ombudsman or []
+    _omb_bad = [r for r in _omb_all
+                if r.get("over_limit") and (r.get("ct_pct") or 0) >= 100.0
+                and not r.get("over_limit")]            # structurally impossible -> guards the flag
+    for _r in _omb_all:
+        _cp = _r.get("ct_pct") or 0
+        if _cp >= 100.0 and not _r.get("over_limit"):
+            _integrity.append({"level": "ERROR", "check": "ombudsman_over_limit_mislabeled",
+                               "record": getattr(_r.get("p"), "registration_number", "?"),
+                               "detail": f"{_cp:.1f}% of limit but not flagged over_limit"})
+    # A product may never be simultaneously over a limit and presented as passing.
+    _over_regs = {getattr(r.get("p"), "registration_number", "") for r in _omb_all
+                  if (r.get("ct_pct") or 0) >= 100.0}
+    _under_regs = {getattr(r.get("p"), "registration_number", "") for r in _omb_all
+                   if not r.get("over_limit")}
+    for _rg in sorted(_over_regs & _under_regs):
+        if _rg:
+            _integrity.append({"level": "ERROR", "check": "product_both_over_limit_and_passing",
+                               "record": _rg,
+                               "detail": "appears in both the over-limit and the passing group"})
+    _errs = [x for x in _integrity if x["level"] == "ERROR"]
+    src_metrics["integrity_checks"] = len(_integrity)
+    src_metrics["integrity_errors"] = len(_errs)
+    debug["integrity_results"] = _integrity
+    if _errs:
+        print("\n" + "=" * 74)
+        print("  PRE-PUBLICATION INTEGRITY GATE — CRITICAL CONTRADICTION(S):")
+        for _x in _errs[:12]:
+            print(f"    [{_x['level']}] {_x['check']} :: {_x['record']} :: {_x['detail']}")
+        print("  FAIL – INTEGRITY ERROR — report NOT generated.")
+        print("=" * 74)
+        sys.exit(2)
     tym_findings = tym_standard_findings(pub)   # lab- & date-aware TYM standard concerns
     compliance_flags = compliance_flags + tym_compliance_rows(tym_findings)   # add TYM transparency leads
     for _r in compliance_flags:                                                # triage into Critical/High/Moderate/Low
@@ -13043,6 +16408,18 @@ def main():
         "held_out_plausibility_gated": held_out_buckets["plausibility_gated"],
         "held_out_coa_source_mismatch": held_out_buckets["coa_source_mismatch"],
         "high_thc_noninfused_flower": len(thc_flower),
+        "medical_only_flower_above_cap": len(potency_medical_only_flower),
+        "market_status_dual_confirmed": sum(1 for p in all_results
+                                            if market_status(p) == MARKET_STATUS_DUAL),
+        "market_status_medical_only": sum(1 for p in all_results
+                                          if market_status(p) == MARKET_STATUS_MEDICAL_ONLY),
+        "market_status_historical_only": sum(1 for p in all_results
+                                             if market_status(p) == MARKET_STATUS_HISTORICAL),
+        "market_status_unknown": sum(1 for p in all_results
+                                     if market_status(p) == MARKET_STATUS_UNKNOWN),
+        "high_thc_flower_type_conflict_held": len(potency_typeconflict),
+        "high_thc_flower_gt35_total_accounted": (len(thc_flower) + len(potency_medical_only_flower)
+                                                 + len(potency_typeconflict)),
         "implausible_flower_potency_excluded": implausible_flower,
         "product_type_mismatch_held": len(potency_typemismatch),   # item 1: flower>45% -> held for review
         "multi_product_coa_documents": sum(1 for p in all_results if getattr(p, "_multi_product_coa", False)),
@@ -13325,9 +16702,14 @@ def main():
 
     # Boundary-clustering ("Convenient Lab Result Groupings") statistical screen over ALL results.
     convenience = analyze_convenience_groupings(all_results, ident, lmap)
+    # V18.4 — per-laboratory microbial reporting-precision profile (labs never pooled).
+    lab_precision = analyze_lab_precision(all_results, lmap)
+    # V18.5 §4 — case-level heavy-metal extraction gap inventory (missing is never zero).
+    metal_gap_rows, metal_gap_summary = metal_extraction_gap_inventory(all_results)
     ctx = dict(draft=draft, status=status, pmap=pmap, lmap=lmap, ident=ident, watch=watch, window=window, acct=_acct,
                date_trace=date_trace, cov_audit=cov_audit, all_results_for_audit=all_results,
-               convenience=convenience,
+               convenience=convenience, lab_precision=lab_precision,
+               metal_gap_rows=metal_gap_rows, metal_gap_summary=metal_gap_summary,
                self_audit_obs=self_audit_obs, prior_run=prior_run, self_improve_runs=len(prior_log) + 1,
                legal_records=legal_records, legal_unreachable=legal_unreachable,
                reg_corroboration=reg_corroboration(all_results),
@@ -13336,6 +16718,8 @@ def main():
                identity_collisions=identity_collisions,
                pesticides=pests, solvents=solvs, mycotoxins=mycos, pathogens=paths,
                thc_flower=thc_flower, infused_potency=infused_potency,
+               potency_medical_only_flower=potency_medical_only_flower,
+               potency_typeconflict=potency_typeconflict,
                potency_typemismatch=potency_typemismatch,
                extract_potency=extract_potency, remediation=remediation,
                cleaner=cleaner, cleaner_review=cleaner_review, zero=zero, debug=debug,
@@ -13343,6 +16727,7 @@ def main():
                source_mismatches=source_mismatches, multi_coa=multi_coa, provenance_rows=provenance_rows,
                sb6_rows=sb6_rows,
                coa_conflicts=coa_conflicts, src_metrics=src_metrics,
+               coa_forensics=coa_forensics, forensic_stats=forensic_stats,
                format_holds=format_holds, fmt_year_rows=fmt_year_rows, conf_mix=dict(conf_mix),
                fail_reasons=fail_reasons, warn_reasons=warn_reasons,
                accounting=dict(window=len(products), scanned_this_run=len(all_results),

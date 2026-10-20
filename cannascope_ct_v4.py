@@ -308,6 +308,19 @@ class Product:
     mold_yeast_raw: str = ""
     parse_note: str = ""
     flags: list = field(default_factory=list)
+    # ── V18: official registry evidence, carried so the report can gate legal conclusions ──
+    # `market` is the CT Brand Registry "Market" column, which reflects the DCP BRAND REGISTRATION
+    # CERTIFICATE designation. Per DCP Notice to Hybrid Retailers (2024-01-05): "while BioTrack
+    # classifies products as 'recreational' or 'medical' based on the type and potency, the official
+    # market designation for a product is assigned on the Brand Registration Certificate. Products
+    # that technically qualify for sale in the adult-use market may be registered as Medical Only in
+    # compliance with an approved Medical Preservation Plan."  CT's adult-use Total-THC caps apply
+    # only to sale to CONSUMERS -- sales to qualifying patients/caregivers are statutorily excepted --
+    # so a >35% flower COA is NOT evidence of a violation unless adult-use eligibility is established.
+    market: str = ""                 # "Both Medical Marijuana and Adult-Use Cannabis" | "Medical Marijuana Only" | "Legacy" | ""
+    processing_technique: str = ""   # Yes / No / "" -- corroborates concentrate/extract classification
+    solvents_used_reg: str = ""      # Yes / No / "" -- corroborates solvent-extracted concentrate
+    chemotype: str = ""
 
 
 # ----------------------------------------------------------------------------
@@ -353,6 +366,10 @@ def _rows_from_csv_text(text: str) -> list:
             registration_number=(row.get("REGISTRATION-NUMBER") or "").strip(),
             label_url=extract_url(row.get("LABEL-IMAGE", "")),
             report_url=extract_url(row.get("LAB-ANALYSIS", "")),
+            market=(row.get("Market") or "").strip(),
+            processing_technique=(row.get("Processing Technique") or "").strip(),
+            solvents_used_reg=(row.get("Solvents Used") or "").strip(),
+            chemotype=(row.get("Chemotype") or "").strip(),
         )
         if p.report_url:
             products.append(p)

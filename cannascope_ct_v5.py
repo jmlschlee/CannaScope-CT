@@ -163,6 +163,17 @@ def _rows_from_csv_text(text: str) -> list:
             registration_number=(row.get("REGISTRATION-NUMBER") or "").strip(),
             label_url=v4.extract_url(row.get("LABEL-IMAGE", "")),
             report_url=report_url,
+            # V18.2 FIX: ProductV5 inherits these from v4.Product, but THIS loader (not v4's) is the
+            # one the run uses, and it never populated them -- so every analyzed product carried
+            # market="" -> UNKNOWN_MARKET_STATUS. That silently defeated the medical-only split:
+            # 27 flower COAs above the 35% cap that ARE registered "Medical Marijuana Only" were
+            # routed to the registration-inconsistency review lead instead of the lawful
+            # medical-only bucket. The official market designation comes from the Brand Registration
+            # Certificate (DCP Notice 2024-01-05) and MUST reach the analysis.
+            market=(row.get("Market") or "").strip(),
+            processing_technique=(row.get("Processing Technique") or "").strip(),
+            solvents_used_reg=(row.get("Solvents Used") or "").strip(),
+            chemotype=(row.get("Chemotype") or "").strip(),
         ))
     return out
 
