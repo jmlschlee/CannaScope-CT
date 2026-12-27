@@ -2898,6 +2898,18 @@ def _process_product(p, session, watch):
         p.parse_note = p.parse_note or "could not download COA"
         p._coa_status = MATCH_LINK_BROKEN if p.report_url else MATCH_LINK_MISSING
         return p
+    # V18.8.1 §2/§7 — LIGHTWEIGHT metadata/hash pass on EVERY successfully retrieved PDF, before
+    # any analysis and before the cache prunes unflagged COAs. Cheap by construction (one byte
+    # read + SHA-256 + regexes, no OCR, no page parsing) and reused by SHA-256 across runs, so a
+    # document whose exact bytes were already fingerprinted costs only its hash. It exists so
+    # METADATA can nominate a document for deep forensics instead of metadata being looked at
+    # only after an analytical conflict has already been found. Never raises into the scan.
+    try:
+        lightweight_scan_pdf(v4.coa_key(p), path,
+                             source_url=getattr(p, "report_url", "") or "",
+                             test_date_iso=_lw_product_test_date(p))
+    except Exception:
+        pass
     full_text = v4.read_pdf_text(path)
     if len(full_text.strip()) < 40:
         p.parse_note = "no extractable text (scanned image?)"
@@ -6728,7 +6740,12 @@ def build_pdf(out_path, report_no, ctx):
     if ctx.get("pathogens"):
         mif.append(f"<b>{len(ctx['pathogens'])}</b> zero-tolerance pathogen detection(s).")
     if ctx.get("coa_conflicts"):
-        _ls = sum(1 for c in ctx["coa_conflicts"] if c.get("relationship") == "Possible lab-shopping indicator")
+        # V18.8.1 §1 — a lab-shopping pattern requires the SAME physical lot. A rejected identity
+        # match cannot evidence one, so only adjudicated same-lot cases are counted.
+        _ls = sum(1 for c in ctx["coa_conflicts"]
+                  if c.get("relationship") == "Possible lab-shopping indicator"
+                  and c.get("final_case_class") in ("true_same_lot_conflict",
+                                                    "true_same_lot_metadata_only"))
         _tail = (f" — including {_ls} possible lab-shopping indicator(s)" if _ls else
                  " — same-lot retests, multiple records for one identifier, or numeric differences (no cross-lab lab-shopping pattern)")
         mif.append(f"<b>{len(ctx['coa_conflicts'])}</b> conflicting-COA review lead(s){_tail}.")
@@ -6783,14 +6800,22 @@ def build_pdf(out_path, report_no, ctx):
         if catcounts:
             patt += f" The most common category statewide is {esc(catcounts[0][0])}."
         glance.append("<b>Statewide pattern:</b> " + patt)
-    _cc = ctx.get("coa_conflicts") or []
+    # V18.8.1 §1 — read the ADJUDICATED counts. A candidate proven to be different physical lots
+    # is not a conflicting COA record and must not be counted as one in a public summary.
+    _recon = ctx.get("case_recon") or {}
+    _cc = (_recon.get("cases_by_class", {}) or {}).get("true_same_lot_conflict")
+    if _cc is None:
+        _cc = [c for c in (ctx.get("coa_conflicts") or [])
+               if c.get("final_case_class") == "true_same_lot_conflict"]
     if any(c["severity"] == "Critical" for c in _cc):
         _cc_conf = sum(1 for c in _cc if c["severity"] in ("Critical", "High"))
-        _cc_ftp = sum(1 for c in _cc if c.get("fail_then_pass"))
-        glance.append(f"<b>Conflicting COA results:</b> Detected {_cc_conf} product record(s) with "
-                      "conflicting pass/fail COA results across lab reports, including "
-                      f"{_cc_ftp} case(s) where an earlier failing microbial result appears followed by a "
-                      "later passing result. Document-level leads flagged for human review.")
+        _cc_ftp = _recon.get("pass_fail_reversals", sum(1 for c in _cc if c.get("fail_then_pass")))
+        glance.append(f"<b>Conflicting COA results:</b> Detected {_cc_conf} <b>confirmed same-lot</b> "
+                      "product record(s) with conflicting pass/fail COA results across lab reports, "
+                      f"including {_cc_ftp} case(s) where an earlier failing microbial result appears "
+                      "followed by a later passing result. Document-level leads flagged for human "
+                      "review. Candidates whose lot identifiers proved to be DIFFERENT are excluded "
+                      "here and reported separately as identity-matching diagnostics.")
     # C4: the "every item is a lead, not a conclusion" caveat is NOT repeated here — it prints once per
     # page in the footer and heads the Most Important Findings box above.
     # C3: differentiate this from "Most Important Findings". That box = the specific leads to act on first;
@@ -7061,8 +7086,21 @@ def build_pdf(out_path, report_no, ctx):
         SEVCOL = {"Critical": "#C0392B", "High": "#E67E22", "Medium": "#9A7B0A", "Low": "#555555"}
         story.append(Spacer(1, 8))
         story.append(HRFlowable(width="100%", thickness=1.4, color=hcol, spaceBefore=2, spaceAfter=6))
-        story.append(Paragraph("MULTIPLE / CONFLICTING COA RECORDS — REVIEW &amp; COMPARE",
+        story.append(Paragraph("MULTIPLE / CONFLICTING COA RECORDS — CONFIRMED SAME-LOT, REVIEW &amp; COMPARE",
                                ParagraphStyle("cch", parent=H1, fontSize=15, leading=18, textColor=hcol)))
+        # V18.8.1 §1 — scope stated before the first case: this section is CONFIRMED SAME-LOT only.
+        story.append(Paragraph(
+            "<b>Scope.</b> Every case below has been adjudicated as the <b>same physical lot</b> — a lot, "
+            "batch or BioTrack identifier is shared across the records. Candidates that were joined only "
+            "by a laboratory order/sample number and whose lot identifiers proved to be <b>different</b> "
+            "are <b>not</b> in this section and are <b>not</b> counted as conflicting COA records anywhere "
+            "in this report; they appear in the clearly labeled identity-matching diagnostic that follows, "
+            "because the matching system's own error rate is itself worth publishing.",
+            ParagraphStyle("ccscope", parent=CTX, fontSize=9.5, leading=13,
+                           textColor=colors.HexColor("#2c3e50"),
+                           backColor=colors.HexColor("#eef7ee"),
+                           borderColor=colors.HexColor("#bcd8bc"), borderWidth=0.6, borderPadding=6,
+                           spaceBefore=6, spaceAfter=8)))
         story.append(Paragraph(
             "This section surfaces every case where the <b>same product/lot identifier</b> (matched on a shared "
             "batch, lot, BioTrack, sample, or product-code identifier) appears on <b>more than one record or COA "
@@ -7089,7 +7127,26 @@ def build_pdf(out_path, report_no, ctx):
         if not items:
             # ISSUE #35 — a "fingerprint" is a per-COA comparison record, NOT a conflict. Say so explicitly
             # so "0 conflicts this window" next to a large fingerprint count never reads as hidden conflicts.
-            msg = ("<b>No conflicting COA result patterns published for this window.</b> "
+            # V18.8.1 §6 — when every candidate was adjudicated away, SAY WHAT WAS EXAMINED AND
+            # WHY IT IS ZERO. "0 conflicts" with no explanation reads as "nothing was looked at".
+            _r0 = ctx.get("case_recon") or {}
+            if _r0.get("candidate_cases"):
+                story.append(Paragraph(
+                    f"<b>{_r0.get('candidate_cases', 0)} candidate match(es) examined; "
+                    f"{_r0.get('true_same_lot_conflicts', 0)} confirmed same-lot conflict(s); "
+                    f"{_r0.get('rejected_identity_matches', 0)} rejected identity match(es); "
+                    f"{_r0.get('unresolved_identity_cases', 0)} unresolved identity case(s); "
+                    f"{_r0.get('pass_fail_reversals', 0)} pass/fail reversal(s).</b> A rejected identity "
+                    "match means the documents were joined by a shared laboratory order/sample number but "
+                    "carry <b>different lot/BioTrack identifiers</b> — they are not the same physical "
+                    "product and their results are not comparable. Those cases are itemized in the "
+                    "identity-matching diagnostic below.",
+                    ParagraphStyle("ccadj", parent=CTX, fontSize=10, leading=14,
+                                   textColor=colors.HexColor("#2c3e50"),
+                                   backColor=colors.HexColor("#eef3f8"),
+                                   borderColor=colors.HexColor("#cdd8e4"), borderWidth=0.6,
+                                   borderPadding=6, spaceBefore=6, spaceAfter=8)))
+            msg = ("<b>No confirmed same-lot conflicting COA result patterns published for this window.</b> "
                    + (f"The {stored:,} “conflict fingerprints” are per-COA comparison records accumulated "
                       "from this and prior runs — they are the <b>population searched, NOT conflicts</b>. "
                       if stored else "")
@@ -7106,18 +7163,34 @@ def build_pdf(out_path, report_no, ctx):
                 TREND))
         # "What changed" scoreboard — so a reader sees the breakdown at a glance and knows the cases are
         # ordered RESULT-CHANGES-FIRST. Counts by what actually differs between the COAs.
+        # V18.8.1 §1/§5 — this scoreboard must ACCOUNT FOR EVERY CASE SHOWN. It previously listed
+        # three change classes that did not sum to the case count, so a section reading
+        # "1 case(s)" above "0 / 0 / 0" was self-contradicting. Counts come from the canonical
+        # reconciliation and the residual is named rather than dropped.
         _n_comp = sum(1 for c in items if c.get("change_class") == "compliance_changed")
         _n_res = sum(1 for c in items if c.get("change_class") == "result_changed")
         _n_meta = sum(1 for c in items if c.get("change_class") == "metadata_only")
+        _n_wdoc = sum(1 for c in items if c.get("kind") == "within-document")
+        _n_other = max(0, len(items) - _n_comp - _n_res - _n_meta - _n_wdoc)
+        _recon_s = ctx.get("case_recon") or {}
+        _rej_n = _recon_s.get("rejected_identity_matches", 0)
+        _unr_n = _recon_s.get("unresolved_identity_cases", 0)
         story.append(Paragraph(
-            f"<b>What changed across these {len(items)} case(s)</b> — listed <b>result-changes first</b>, "
-            "metadata-only differences last:<br/>"
+            f"<b>What changed across these {len(items)} confirmed same-lot case(s)</b> — listed "
+            "<b>result-changes first</b>, metadata-only differences last:<br/>"
             f"• <b>{_n_comp}</b> where the <b>compliance outcome changed</b> (PASS↔FAIL or DETECTED↔ND) — the most "
             "significant to review.<br/>"
             f"• <b>{_n_res}</b> where the <b>reported analytical result changed</b> (different value or status) but the "
             "pass/fail outcome stayed the same.<br/>"
             f"• <b>{_n_meta}</b> where the <b>reported results are identical</b> and only administrative metadata "
-            "(COA reference, date) differs — kept for completeness, least significant.",
+            "(COA reference, date) differs — kept for completeness, least significant.<br/>"
+            + (f"• <b>{_n_wdoc}</b> within-document inconsistency on a single COA.<br/>" if _n_wdoc else "")
+            + (f"• <b>{_n_other}</b> other adjudicated same-lot case(s).<br/>" if _n_other else "")
+            + (f"<br/><b>Excluded from the {len(items)} above</b> and reported separately in the "
+               f"identity-matching diagnostic below: <b>{_rej_n}</b> rejected identity match(es) "
+               f"(proven NOT the same physical lot) and <b>{_unr_n}</b> case(s) whose same-lot status "
+               "could not be established."
+               if (_rej_n or _unr_n) else ""),
             ParagraphStyle("scbx", parent=CTX, fontSize=9.5, leading=13, alignment=0,
                            textColor=colors.HexColor("#2c3e50"), backColor=colors.HexColor("#eef3f8"),
                            borderColor=colors.HexColor("#cdd8e4"), borderWidth=0.6, borderPadding=6,
@@ -7361,11 +7434,86 @@ def build_pdf(out_path, report_no, ctx):
                          crows,
                          [0.32*inch, 1.55*inch, 2.45*inch, 1.5*inch, 1.5*inch, 1.7*inch, 1.35*inch],
                          hc=hcol, band="#f6f6f6", big=True, aligns=["C", "L", "L", "L", "L", "L", "L"]))
-        story.append(Paragraph(f"All {len(items)} conflicting-COA review case(s) shown above (one row each); the "
-                               "same data with full COA links is in <b>Data Exports/conflicting_coa_results.csv</b>.", CTX))
+        story.append(Paragraph(f"All {len(items)} <b>confirmed same-lot</b> conflicting-COA review case(s) shown "
+                               "above (one row each); the same data with full COA links, including the rejected "
+                               "identity matches reported separately below, is in "
+                               "<b>Data Exports/conflicting_coa_results.csv</b> with a "
+                               "<b>final_case_class</b> column.", CTX))
         story.append(Paragraph("Validation &amp; self-audit: This section flags document-level discrepancies "
                                "only. It does not prove intent, misconduct, remediation, or unlawful conduct "
                                "without further verification.", note_st))
+
+    def emit_identity_diagnostics(items):
+        """V18.8.1 §1/§6 — REJECTED IDENTITY MATCHES and unresolved identity cases.
+
+        These are diagnostics about CannaScope's own record-matching, NOT findings about a product.
+        They are published because the matching system's error rate belongs in the open, and they
+        are kept rigorously out of every conflict, retest, pass/fail and multiple-COA counter."""
+        from reportlab.platypus import HRFlowable
+        if not items:
+            return
+        _rej = [c for c in items if c.get("final_case_class") == "rejected_identity_match"]
+        _unr = [c for c in items if c.get("final_case_class") == "unresolved_identity"]
+        _par = [c for c in items if c.get("final_case_class") == "parser_error_suspected"]
+        gcol = colors.HexColor("#5b6b7a")
+        story.append(Spacer(1, 10))
+        story.append(HRFlowable(width="100%", thickness=1.2, color=gcol, spaceBefore=2, spaceAfter=6))
+        story.append(Paragraph(
+            "REJECTED IDENTITY MATCH / RECORD-MATCHING DIAGNOSTIC — NOT PRODUCT FINDINGS",
+            ParagraphStyle("idh", parent=H1, fontSize=13.5, leading=16.5, textColor=gcol)))
+        intro_box(
+            "<b>What this section is.</b> Each case below was detected as a <i>candidate</i> match between "
+            "two records and then <b>adjudicated and rejected</b>, or left unresolved. None of them is "
+            "counted anywhere in this report as a conflicting COA record, a same-lot retest, a pass/fail "
+            "conflict, or a multiple-COA alert, because the records are <b>not established to be the same "
+            "physical product</b>.<br/><br/>"
+            "<b>Why they are published anyway.</b> A matching system that joins two different lots on a "
+            "shared laboratory order or sample number has an error rate, and that error rate is a fact "
+            "about this program — not about any producer or laboratory. Publishing it is how the "
+            "program's own limitations stay visible instead of being quietly discarded.<br/><br/>"
+            "<b>What these cases do NOT mean.</b> A rejected identity match is <b>not</b> evidence of a "
+            "conflicting result, a failed retest, lab-shopping, a violation, or any wrongdoing by a "
+            "producer or laboratory. It is a statement about two <i>documents</i> being wrongly paired by "
+            "an identifier, and nothing more.", color="#44515d")
+        rows = []
+        for i, c in enumerate(_rej + _unr + _par, 1):
+            try:
+                _prod_lbl = producer_short(c["members"][0]["p"], ident)
+            except Exception:
+                _prod_lbl = c.get("producer") or "—"
+            rows.append([
+                Paragraph(str(i), cellc),
+                Paragraph(f'<b>{esc(c.get("final_case_label") or "")}</b>', cell),
+                Paragraph(f'<b>{esc(c.get("product") or "—")}</b>'
+                          + (f'<br/><font size="8">{esc(_prod_lbl)}</font>' if _prod_lbl else ''), cell),
+                Paragraph(esc(c.get("category") or "—"), cell),
+                Paragraph(esc(c.get("shared_id") or "—"), cell),
+                Paragraph(esc((c.get("identity_reason") or c.get("timeline") or "—"))[:600], cell),
+            ])
+        story.append(tbl(["#", "Adjudicated classification", "Product · Producer", "Test category",
+                          "Identifier that joined them", "Why the join was rejected or left unresolved"],
+                         rows,
+                         [0.32*inch, 1.5*inch, 1.75*inch, 1.1*inch, 1.3*inch, 4.0*inch],
+                         hc=gcol, band="#f4f6f8", big=True,
+                         aligns=["C", "L", "L", "L", "L", "L"]))
+        _bits = []
+        if _rej:
+            _bits.append(f"<b>{len(_rej)}</b> rejected identity match(es) — proven NOT the same physical lot")
+        if _unr:
+            _bits.append(f"<b>{len(_unr)}</b> unresolved identity case(s) — same-lot status could not be "
+                         "established from the available identifiers")
+        if _par:
+            _bits.append(f"<b>{len(_par)}</b> suspected parser/extraction artifact(s)")
+        story.append(Paragraph(
+            "; ".join(_bits) + ". Every one is <b>excluded</b> from the confirmed same-lot conflict count, "
+            "the pass/fail reversal count and the multiple-COA alert count. The same rows, with the "
+            "<b>final_case_class</b> column, are in <b>Data Exports/conflicting_coa_results.csv</b> and "
+            "<b>Data Exports/rejected_identity_matches.csv</b>.", CTX))
+        story.append(Paragraph(
+            "Validation &amp; self-audit: an unresolved identity case is NEVER promoted to a conflict. "
+            "Where only a laboratory order or sample number is shared and no lot/batch/BioTrack "
+            "identifier exists to corroborate it, this report says the same-lot status is unestablished "
+            "rather than assuming it.", note_st))
 
     _conflicts = ctx.get("coa_conflicts") or []
     # (the Conflicting-COA section now renders as a consistent findings section lower down — after the
@@ -7982,8 +8130,40 @@ def build_pdf(out_path, report_no, ctx):
         "changed a test result. Retrieval timestamps are ours, not the laboratory's. <b>Legitimate "
         "retesting, remediation and document regeneration produce exactly these signatures, so "
         "nothing here is evidence of fraud, manipulation or wrongdoing.</b>", color="#7a1f17")
-    # ---- FORENSIC METADATA SUMMARY (brief §7) ----
+    # ---- FORENSIC METADATA SUMMARY (brief §7, expanded per V18.8.1 §8) ----
+    # Every count below comes from the canonical reconciliation object, so this table cannot
+    # disagree with the cover, the executive summary, the narrative or the CSV exports.
+    _rec8 = ctx.get("case_recon") or {}
     _sum_rows = [
+        ["— LIGHTWEIGHT METADATA PASS (every retrieved COA) —", ""],
+        ["COAs lightweight-scanned this run", f"{_rec8.get('lightweight_scanned', 0):,}"],
+        ["Metadata successfully read", f"{_rec8.get('lightweight_metadata_read', 0):,}"],
+        ["Metadata unavailable (not a suspicious signal)",
+         f"{_rec8.get('lightweight_metadata_unavailable', 0):,}"],
+        ["Fingerprints reused by SHA-256 (identical bytes, no re-parse)",
+         f"{_rec8.get('lightweight_reused_by_sha', 0):,}"],
+        ["Hash changes vs a preserved version", f"{_rec8.get('lightweight_hash_changes', 0):,}"],
+        ["New versions preserved (earlier originals never overwritten)",
+         f"{_rec8.get('lightweight_new_versions_preserved', 0):,}"],
+        ["Metadata-triggered forensic candidates", f"{_rec8.get('metadata_triggered_candidates', 0):,}"],
+        ["— ADJUDICATED CASE ACCOUNTING —", ""],
+        ["Candidate matches examined", f"{_rec8.get('candidate_cases', 0):,}"],
+        ["Analytical-conflict-triggered candidates",
+         f"{_rec8.get('analytical_conflict_triggered_candidates', 0):,}"],
+        ["CONFIRMED same-lot analytical conflicts", f"{_rec8.get('true_same_lot_conflicts', 0):,}"],
+        ["Same confirmed lot, metadata-only difference", f"{_rec8.get('metadata_only_same_lot', 0):,}"],
+        ["PASS/FAIL (or DETECTED/ND) reversals", f"{_rec8.get('pass_fail_reversals', 0):,}"],
+        ["REJECTED identity matches (not the same physical lot)",
+         f"{_rec8.get('rejected_identity_matches', 0):,}"],
+        ["Unresolved identity cases (same-lot status unestablished)",
+         f"{_rec8.get('unresolved_identity_cases', 0):,}"],
+        ["Within-document inconsistencies (single COA)",
+         f"{_rec8.get('within_document_inconsistencies', 0):,}"],
+        ["Suspected parser/extraction artifacts", f"{_rec8.get('parser_artifacts_suspected', 0):,}"],
+        ["Signatures found (lightweight pass)", f"{_rec8.get('lightweight_signatures_found', 0):,}"],
+        ["Post-signing modification DETERMINED (lightweight pass)",
+         f"{_rec8.get('lightweight_post_signing_determined', 0):,}"],
+        ["— DEEP FORENSIC PASS (nominated cases only) —", ""],
         ["Candidate conflict cases in this window", f"{_fstat.get('cases_total', 0):,}"],
         ["Cases forensically examined", f"{_fstat.get('cases_examined', 0):,}"],
         ["Cases queued for a later run (not hidden)", f"{_fstat.get('pending_queued', 0):,}"],
@@ -8844,7 +9024,14 @@ def build_pdf(out_path, report_no, ctx):
 
     story.append(_SectionMark("conflicts"))
     # ---------------- CONFLICTING COA RESULTS (consistent findings-section placement) ----------------
-    emit_conflicts(_conflicts)
+    # V18.8.1 §1/§6 — the SPLIT happens here, from the final adjudicated class stamped once by
+    # apply_final_case_classes(). Product findings go to the conflict section; rejected and
+    # unresolved identity matches go to the labeled matching diagnostic. No section re-derives
+    # this split, so they cannot disagree.
+    _prod_cases = [c for c in _conflicts if c.get("is_product_finding")]
+    _diag_cases = [c for c in _conflicts if not c.get("is_product_finding")]
+    emit_conflicts(_prod_cases)
+    emit_identity_diagnostics(_diag_cases)
 
     story.append(_SectionMark("ombudsman"))
     # ---------------- CT CANNABIS OMBUDSMAN — MEDICAL PATIENT SAFETY (V9 add-on) ----------------
@@ -10180,9 +10367,21 @@ def compute_run_audit(debug, date_trace, products, all_results, pub, flagged, co
             if m:
                 return ylo <= int(m.group(1)) <= yhi
         return None
-    conf_total = len(coa_conflicts or [])
-    conf_in = sum(1 for c in (coa_conflicts or []) if _in(c) is True)
-    conf_out = sum(1 for c in (coa_conflicts or []) if _in(c) is False)
+    # V18.8.1 §1 — the SELF-AUDIT reads the same finalized classification every other section
+    # reads. "Conflicting-COA records" here means CONFIRMED SAME-LOT cases only; a candidate proven
+    # to be different physical lots is accounted for separately and never inflates this number.
+    _adjudicated = [c for c in (coa_conflicts or [])
+                    if c.get("final_case_class") in ("true_same_lot_conflict",
+                                                     "true_same_lot_metadata_only",
+                                                     "within_document_inconsistency")]
+    conf_candidates = len(coa_conflicts or [])
+    conf_rejected = sum(1 for c in (coa_conflicts or [])
+                        if c.get("final_case_class") == "rejected_identity_match")
+    conf_unresolved = sum(1 for c in (coa_conflicts or [])
+                          if c.get("final_case_class") == "unresolved_identity")
+    conf_total = len(_adjudicated)
+    conf_in = sum(1 for c in _adjudicated if _in(c) is True)
+    conf_out = sum(1 for c in _adjudicated if _in(c) is False)
     # producer reconciliation (registry window vs final report)
     def plabel(p):
         try: return ident.resolve(p.producer)["label"] if ident else (p.producer or "(unknown)")
@@ -10290,6 +10489,8 @@ def compute_run_audit(debug, date_trace, products, all_results, pub, flagged, co
         cache_hits=G("csv_cache_hits", G("cache_hits", 0)), ledger_reused=reused,
         analysis_version=ANALYSIS_VERSION,
         conflict_records_total=conf_total, conflict_records_inside_window=conf_in, conflict_records_outside_window=conf_out,
+        conflict_candidate_cases=conf_candidates, conflict_rejected_identity=conf_rejected,
+        conflict_unresolved_identity=conf_unresolved,
         producers_expected=len(expected), producers_actual=len(in_report & set(expected)), producers_missing=len(missing),
         missing_producers=missing, producer_rows=prod_rows,
         coverage_gap_reasons=gap_reasons, coverage_gap_rows=gap_rows,
@@ -11219,12 +11420,15 @@ def write_outputs(ctx):
     def _cc_lim(m):
         return (m.get("limit") if m.get("limit") is not None else "")
     _w(P("conflicting_coa_results.csv"),
-       ["rank", "type", "relationship", "severity", "earlier_fail_later_pass", "product", "strain", "product_type",
+       ["rank", "final_case_class", "final_case_label", "is_product_finding",
+        "type", "relationship", "severity", "earlier_fail_later_pass", "product", "strain", "product_type",
         "producer_dba", "shared_identifier", "test_category",
         "lab1", "lab1_date", "lab1_result", "lab1_stated_limit", "lab1_status",
         "lab2", "lab2_date", "lab2_result", "lab2_stated_limit", "lab2_status",
         "difference", "timeline_note", "human_review", "source_pages", "lab1_coa", "lab2_coa"],
-       [[i, c["kind"], c.get("relationship", ""), c["severity"], ("yes" if c.get("fail_then_pass") else "no"),
+       [[i, c.get("final_case_class", ""), c.get("final_case_label", ""),
+         ("yes" if c.get("is_product_finding") else "no"),
+         c["kind"], c.get("relationship", ""), c["severity"], ("yes" if c.get("fail_then_pass") else "no"),
          c["product"], c["strain"], c["product_type"], ident.resolve(c["producer"])["label"],
          c["shared_id"], c["category"],
          c["lab1"]["lab"], c["lab1"]["date_str"], _cc_cell(c["lab1"]), _cc_lim(c["lab1"]), c["lab1"]["status"],
@@ -11251,6 +11455,54 @@ def write_outputs(ctx):
          ("yes" if r.get("transparency_failure") else "no"), ("yes" if r.get("severe_chromium") else "no"),
          r.get("public_disclosure", ""), r.get("fail_coa", ""), r.get("later_coa", ""), r.get("label", "")]
         for r in _nrf_export])
+
+    # V18.8.1 §1/§6 — REJECTED IDENTITY MATCHES as their own export, so the matching system's
+    # own error rate is auditable separately from any product finding.
+    _recon_x = ctx.get("case_recon") or {}
+    _by_cls = _recon_x.get("cases_by_class") or {}
+    _rej_x = list(_by_cls.get("rejected_identity_match") or [])
+    _unr_x = list(_by_cls.get("unresolved_identity") or [])
+    _w(P("rejected_identity_matches.csv"),
+       ["final_case_class", "final_case_label", "product", "producer_dba", "product_type",
+        "test_category", "identifier_that_joined_them", "identity_verdict", "identity_reason",
+        "lab1", "lab1_date", "lab1_status", "lab2", "lab2_date", "lab2_status",
+        "counted_as_conflicting_coa", "counted_as_pass_fail_reversal", "lab1_coa", "lab2_coa",
+        "what_this_does_not_mean"],
+       [[c.get("final_case_class", ""), c.get("final_case_label", ""), c.get("product", ""),
+         c.get("producer", ""), c.get("product_type", ""), c.get("category", ""),
+         c.get("shared_id", ""), c.get("identity_verdict", ""), c.get("identity_reason", ""),
+         (c.get("lab1") or {}).get("lab", ""), (c.get("lab1") or {}).get("date_str", ""),
+         (c.get("lab1") or {}).get("status", ""),
+         (c.get("lab2") or {}).get("lab", ""), (c.get("lab2") or {}).get("date_str", ""),
+         (c.get("lab2") or {}).get("status", ""),
+         "no", "no",
+         (c.get("lab1") or {}).get("coa_url", ""), (c.get("lab2") or {}).get("coa_url", ""),
+         "NOT evidence of a conflicting result, a failed retest, lab-shopping, a violation, or any "
+         "wrongdoing by a producer or laboratory. It records that two DOCUMENTS were joined by an "
+         "identifier and that the join was rejected or could not be corroborated."]
+        for c in (_rej_x + _unr_x)])
+
+    # V18.8.1 §2/§3 — metadata review candidates raised by the LIGHTWEIGHT pass (review leads only).
+    try:
+        _lw_rows = lightweight_signal_rows()
+    except Exception:
+        _lw_rows = []
+    _w(P("metadata_review_candidates.csv"),
+       ["registration_number", "sha256", "test_date", "acquired_at_local", "signal",
+        "objective_statement", "caveat", "earlier_version_bytes_preserved", "source_url",
+        "what_this_does_not_mean"],
+       [[r.get("registration_number", ""), r.get("sha256", ""), r.get("test_date", ""),
+         r.get("acquired_at_local", ""), r.get("signal", ""), r.get("objective_statement", ""),
+         r.get("caveat", ""), r.get("earlier_version_bytes_preserved", ""), r.get("source_url", ""),
+         "A review lead about the DOCUMENT FILE. It does not establish that a test result was "
+         "altered, who altered it, why it changed, or that anything improper occurred."]
+        for r in _lw_rows])
+
+    # V18.8.1 §5 — the canonical reconciliation itself, exported so every published count can be
+    # checked against the one object all report sections read from.
+    _w(P("case_reconciliation.csv"), ["counter", "value"],
+       [[k, v] for k, v in sorted(_recon_x.items())
+        if isinstance(v, (int, float, str)) and k != "cases_by_class"])
 
     # convenient lab result groupings (boundary-clustering statistical screen)
     _conv_export = ctx.get("convenience") or {}
@@ -12080,7 +12332,19 @@ def conflict_failure_findings(coa_conflicts):
                             date=m.get("date_str", ""), value=m.get("value"), limit=m.get("limit"),
                             unit=m.get("unit", ""), raw=m.get("raw", ""), status=m.get("status", ""),
                             coa_url=m.get("coa_url", ""), reg=m.get("reg", ""),
-                            shared_id=c.get("shared_id", ""), later_pass=bool(c.get("fail_then_pass")),
+                            shared_id=c.get("shared_id", ""),
+                            # V18.8.1 §1 — a "later passing result for the SAME LOT" can only be
+                            # asserted when the same-lot identity was CONFIRMED. On a rejected or
+                            # unresolved identity the exceedance is still real and still published,
+                            # but the retest/reversal claim is withheld rather than guessed.
+                            later_pass=bool(c.get("fail_then_pass")) and c.get(
+                                "final_case_class") in ("true_same_lot_conflict",
+                                                        "true_same_lot_metadata_only", None),
+                            same_lot_established=(c.get("final_case_class") in
+                                                  ("true_same_lot_conflict",
+                                                   "true_same_lot_metadata_only")),
+                            final_case_class=c.get("final_case_class", ""),
+                            identity_verdict=c.get("identity_verdict", ""),
                             severity=c.get("severity", ""),
                             analyte=_aname, analyte_key=_akey, contaminant_class=_cls,
                             remediation_possible=CONTAMINANT_CLASSES[_cls]["remediation_possible"]))
@@ -12231,6 +12495,14 @@ def non_remediable_findings(conflicts, flagged):
     for f in (conflicts or []):
         cls = f.get("contaminant_class") or contaminant_class(f.get("analyte_key") or f.get("category", ""))
         if cls not in (CLASS_HEAVY_METAL, CLASS_MYCOTOXIN):
+            continue
+        # V18.8.1 §1 — a fail->pass REVERSAL is a same-lot claim. Where the identity was rejected
+        # (different physical lots) or never corroborated, this case cannot evidence a reversal and
+        # is not carried into the reversal surfacing. A standalone over-limit metal on a published
+        # product is unaffected: it is added from the published set further down, so no real
+        # exceedance is lost by this guard.
+        if f.get("final_case_class") in ("rejected_identity_match", "unresolved_identity",
+                                         "parser_error_suspected"):
             continue
         a = f.get("lab1") or {}
         b = f.get("lab2") or {}
@@ -12762,6 +13034,418 @@ def _clean_meta(v):
     return t.strip()[:200]
 
 
+# ══════════════════════════════════════════════════════════════════════════════════════
+# V18.8.1 — LIGHTWEIGHT METADATA / HASH SCAN  (change-brief §2, §3, §4, §7)
+#
+# Runs on EVERY successfully retrieved COA PDF during normal ingestion. It is deliberately
+# NOT the deep forensic chronology (extract_pdf_forensics): no OCR, no pdfplumber, no page
+# text, no content hash. One read of the bytes already on disk, a SHA-256, and a set of
+# byte-level regexes. Its job is to let METADATA NOMINATE a document for deep forensics,
+# instead of metadata only ever being examined after an analytical conflict was already found.
+#
+# Honesty constraints carried from the brief (§10):
+#   * A changed hash / ModDate / Producer / XMP field means the DOCUMENT BYTES OR METADATA
+#     differ. It does NOT establish that a test result was altered, who altered it, why, or
+#     that anything improper occurred. Every signal below is a REVIEW LEAD, never evidence
+#     of laboratory manipulation.
+#   * ABSENCE of optional metadata is never a signal (§8). A COA with no XMP packet and no
+#     ModDate is ordinary, not suspicious.
+#   * Laboratory events, registry events, PDF file metadata, source-server metadata and
+#     CannaScope acquisition events stay in separate namespaces and are never merged.
+# ══════════════════════════════════════════════════════════════════════════════════════
+LIGHTWEIGHT_STORE = os.path.join(OUT_DIR, "COA Lightweight Fingerprints.json")
+LIGHTWEIGHT_PARSER_VERSION = "1"
+
+# CreationDate vs ModDate divergence below this is normal production noise (a document
+# written and finalized in the same session), not a lead worth a reviewer's time.
+_LW_DIVERGE_DAYS = 1.0
+# A PDF created this many days BEFORE the COA test date is chronologically odd enough to
+# state objectively. (It is routinely explained by template re-use; it is not an accusation.)
+_LW_PRECEDES_TEST_DAYS = 1.0
+
+_LW_LOCK = threading.Lock()
+_LW_STORE = None          # {sha256: cheap metadata record}        — cross-run, never pruned
+_LW_REGS = None           # {reg: [{sha256, first_seen, source_url, ...}, ...]} version history
+_LW_SIGNALS = []          # metadata-nominated review candidates, this run
+_LW_STATS = {"scanned": 0, "metadata_read": 0, "metadata_unavailable": 0,
+             "reused_by_sha": 0, "hash_changes": 0, "nominated": 0,
+             "signatures_found": 0, "post_signing_determined": 0,
+             "new_versions_preserved": 0, "scan_errors": 0}
+
+
+def _load_lightweight_store():
+    """Persistent sha-keyed lightweight fingerprints + per-reg version history. Never raises."""
+    global _LW_STORE, _LW_REGS
+    if _LW_STORE is not None:
+        return _LW_STORE, _LW_REGS
+    _LW_STORE, _LW_REGS = {}, {}
+    try:
+        with open(LIGHTWEIGHT_STORE, encoding="utf-8") as f:
+            d = json.load(f) or {}
+        if isinstance(d, dict):
+            _LW_STORE = d.get("by_sha") or {}
+            _LW_REGS = d.get("by_reg") or {}
+    except Exception:
+        _LW_STORE, _LW_REGS = {}, {}
+    return _LW_STORE, _LW_REGS
+
+
+def _save_lightweight_store():
+    """Persist the lightweight store. Never raises; a failure degrades to in-memory only."""
+    try:
+        store, regs = _load_lightweight_store()
+        tmp = LIGHTWEIGHT_STORE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"parser_version": LIGHTWEIGHT_PARSER_VERSION,
+                       "written_at": datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+                       "by_sha": store, "by_reg": regs}, f, indent=1)
+        os.replace(tmp, LIGHTWEIGHT_STORE)
+        return True
+    except Exception:
+        return False
+
+
+def _cheap_pdf_metadata(raw):
+    """Byte-level PDF metadata — NO object parsing, NO page text, NO OCR.
+
+    This is the cheap half of extract_pdf_forensics, factored out so the lightweight pass and
+    the deep pass can never disagree about what the bytes say. Returns a dict; an absent field
+    is absent rather than guessed."""
+    rec = {"pdf_version": None, "startxref_count": None, "eof_count": None,
+           "incremental_updates": None, "has_signature": False, "signature_byteranges": 0,
+           "has_embedded_files": False, "annotation_objects": 0,
+           "info": {}, "xmp": {}, "xmp_present": False}
+    m = re.match(rb"%PDF-(\d+\.\d+)", raw[:32])
+    if m:
+        rec["pdf_version"] = m.group(1).decode("ascii", "replace")
+    rec["startxref_count"] = raw.count(b"startxref")
+    rec["eof_count"] = raw.count(b"%%EOF")
+    rec["incremental_updates"] = max(0, min(rec["startxref_count"], rec["eof_count"]) - 1)
+    rec["has_signature"] = bool(re.search(rb"/Type\s*/Sig|/SubFilter\s*/adbe|/ETSI\.CAdES", raw))
+    rec["signature_byteranges"] = len(re.findall(rb"/ByteRange", raw))
+    rec["has_embedded_files"] = bool(re.search(rb"/EmbeddedFile|/Filespec", raw))
+    rec["annotation_objects"] = len(re.findall(rb"/Annots", raw))
+    for k, pat in _XMP_PATTERNS.items():
+        mm = re.search(pat, raw)
+        if mm:
+            rec["xmp"][k] = _clean_meta(mm.group(1).decode("utf-8", "replace"))
+    rec["xmp_present"] = bool(rec["xmp"]) or bool(re.search(rb"<x:xmpmeta", raw))
+    # Info-dictionary fields straight out of the bytes: the trailer /Info object is a flat
+    # dictionary, so a targeted regex gets CreationDate/ModDate/Producer/Creator/Author without
+    # building an object graph. Encrypted or object-stream-compressed metadata simply won't match,
+    # which is reported as unavailable rather than guessed at.
+    for key in ("CreationDate", "ModDate", "Producer", "Creator", "Author", "Title"):
+        mm = re.search(rb"/" + key.encode("ascii") + rb"\s*\(((?:[^()\\]|\\.){0,240}?)\)", raw)
+        if mm:
+            try:
+                v = _clean_meta(mm.group(1).decode("latin-1", "replace"))
+            except Exception:
+                v = ""
+            if v:
+                rec["info"][key] = v
+        else:  # hex-string form: /ModDate <FEFF00440020...>
+            mh = re.search(rb"/" + key.encode("ascii") + rb"\s*<([0-9A-Fa-f\s]{4,480})>", raw)
+            if mh:
+                try:
+                    hx = re.sub(rb"\s+", b"", mh.group(1))
+                    b = bytes.fromhex(hx.decode("ascii"))
+                    v = _clean_meta(b.decode("utf-16-be" if b[:2] in (b"\xfe\xff",) else "latin-1",
+                                             "replace"))
+                    if v:
+                        rec["info"][key] = v
+                except Exception:
+                    pass
+    return rec
+
+
+def _lw_iso(v):
+    """A PDF or XMP date string -> 'YYYY-MM-DD HH:MM:SS' (or None). Reuses _pdf_date_parse for
+    PDF D: form; XMP is already ISO-8601."""
+    t = _clean_meta(v)
+    if not t:
+        return None
+    if t.upper().startswith("D:") or re.match(r"^\d{14}", t):
+        iso, _tz = _pdf_date_parse(t)
+        return iso
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ]?(\d{2}:\d{2}:\d{2})?", t)
+    if m:
+        return (m.group(1) + (" " + m.group(2) if m.group(2) else "")) or None
+    return None
+
+
+def _lw_days_between(a, b):
+    """Absolute day gap between two 'YYYY-MM-DD[ HH:MM:SS]' strings, or None."""
+    try:
+        f = "%Y-%m-%d %H:%M:%S"
+        da = datetime.datetime.strptime((a or "")[:19] if len(a or "") > 10 else (a or "") + " 00:00:00", f)
+        db = datetime.datetime.strptime((b or "")[:19] if len(b or "") > 10 else (b or "") + " 00:00:00", f)
+        return abs((da - db).total_seconds()) / 86400.0
+    except Exception:
+        return None
+
+
+def _lw_signed_days(later, earlier):
+    """Signed day gap (later - earlier), or None. Positive => `later` is after `earlier`."""
+    try:
+        f = "%Y-%m-%d %H:%M:%S"
+        dl = datetime.datetime.strptime((later or "")[:19] if len(later or "") > 10 else (later or "") + " 00:00:00", f)
+        de = datetime.datetime.strptime((earlier or "")[:19] if len(earlier or "") > 10 else (earlier or "") + " 00:00:00", f)
+        return (dl - de).total_seconds() / 86400.0
+    except Exception:
+        return None
+
+
+def _lw_metadata_signals(reg, rec, prior_versions, test_date_iso=""):
+    """METADATA REVIEW SIGNALS for one document (brief §3).
+
+    Every return value is a review lead with the objective statement that supports it. None of
+    them asserts laboratory manipulation, an amendment, or who did anything. Absence of optional
+    metadata raises nothing (§8)."""
+    out = []
+    info, xmp = rec.get("info") or {}, rec.get("xmp") or {}
+    created = _lw_iso(info.get("CreationDate"))
+    modified = _lw_iso(info.get("ModDate"))
+    xcreate = _lw_iso(xmp.get("xmp_create_date"))
+    xmodify = _lw_iso(xmp.get("xmp_modify_date"))
+
+    # (1) same source/COA id retrieved with DIFFERENT bytes than a version already on file
+    prior_shas = [v.get("sha256") for v in (prior_versions or []) if v.get("sha256")]
+    if prior_shas and rec.get("sha256") not in prior_shas:
+        prev = prior_versions[-1]
+        out.append({
+            "signal": "hash_changed_vs_preserved_version",
+            "statement": (f"the same COA reference was retrieved with different bytes than the "
+                          f"version already on file (SHA-256 {str(prev.get('sha256') or '')[:16]} "
+                          f"-> {str(rec.get('sha256') or '')[:16]})"),
+            "bytes_of_earlier_version_preserved": bool(prev.get("stored")),
+            "caveat": ("different bytes mean the document or its metadata differ; this does not "
+                       "establish that any test result changed"),
+        })
+    # (2) PDF CreationDate vs ModDate materially diverge
+    if created and modified:
+        g = _lw_days_between(modified, created)
+        if g is not None and g >= _LW_DIVERGE_DAYS:
+            out.append({
+                "signal": "pdf_creation_vs_modification_diverge",
+                "statement": (f"PDF /CreationDate {created} and /ModDate {modified} differ by "
+                              f"{g:.1f} day(s)"),
+                "caveat": ("PDF timestamps describe the FILE, not a laboratory action; ModDate is "
+                           "not an amendment date"),
+            })
+    # (3) XMP create/modify diverge, or conflict with the Info-dictionary dates
+    if xcreate and xmodify:
+        g = _lw_days_between(xmodify, xcreate)
+        if g is not None and g >= _LW_DIVERGE_DAYS:
+            out.append({
+                "signal": "xmp_create_vs_modify_diverge",
+                "statement": f"XMP CreateDate {xcreate} and ModifyDate {xmodify} differ by {g:.1f} day(s)",
+                "caveat": "XMP timestamps describe the file's metadata packet, not a laboratory action",
+            })
+    for a, b, lab in ((created, xcreate, "creation"), (modified, xmodify, "modification")):
+        if a and b:
+            g = _lw_days_between(a, b)
+            if g is not None and g >= _LW_DIVERGE_DAYS:
+                out.append({
+                    "signal": f"pdf_vs_xmp_{lab}_date_conflict",
+                    "statement": (f"the Info-dictionary {lab} date ({a}) and the XMP {lab} date "
+                                  f"({b}) disagree by {g:.1f} day(s)"),
+                    "caveat": "two metadata namespaces in the same file disagree; neither is a laboratory record",
+                })
+    # (4) producing software changed between preserved versions of the same COA
+    for fld, label in (("Producer", "/Producer"), ("Creator", "/Creator")):
+        cur = (info.get(fld) or "").strip()
+        for v in (prior_versions or []):
+            was = ((v.get("info") or {}).get(fld) or "").strip()
+            if cur and was and cur != was:
+                out.append({
+                    "signal": "producing_software_changed_between_versions",
+                    "statement": f"{label} changed between preserved versions: {was!r} -> {cur!r}",
+                    "caveat": "a different producing tool means the file was regenerated; it does not identify who or why",
+                })
+                break
+    # (5) DocumentID / InstanceID changed between versions where the fields exist
+    for fld, label in (("xmp_document_id", "xmpMM:DocumentID"), ("xmp_instance_id", "xmpMM:InstanceID")):
+        cur = (xmp.get(fld) or "").strip()
+        for v in (prior_versions or []):
+            was = ((v.get("xmp") or {}).get(fld) or "").strip()
+            if cur and was and cur != was:
+                out.append({
+                    "signal": "xmp_identifier_changed_between_versions",
+                    "statement": f"{label} changed between preserved versions: {was!r} -> {cur!r}",
+                    "caveat": "an XMP identifier change marks a new file instance, not a result change",
+                })
+                break
+    # (6) a signature exists and bytes fall OUTSIDE the signed range
+    if rec.get("post_signing_modification") == "content_appended_after_signed_range":
+        out.append({
+            "signal": "content_outside_signed_byte_range",
+            "statement": (rec.get("signature_determination")
+                          or "a cryptographic signature's /ByteRange does not cover the whole file"),
+            "caveat": ("this is determined from the signature arithmetic; it establishes that bytes "
+                       "were added after signing, not what they say or who added them"),
+        })
+    # (7) metadata chronology materially unusual against the COA test chronology
+    if created and test_date_iso:
+        d = _lw_signed_days(test_date_iso, created)
+        if d is not None and d >= _LW_PRECEDES_TEST_DAYS:
+            out.append({
+                "signal": "pdf_created_before_test_date",
+                "statement": (f"the PDF /CreationDate ({created}) precedes the COA test date "
+                              f"({test_date_iso}) by {d:.1f} day(s)"),
+                "caveat": ("routinely explained by a re-used document template; it is a chronology "
+                           "observation about the FILE, not a finding about the test"),
+            })
+    return out
+
+
+def _lw_product_test_date(p):
+    """The record's COA TEST date as 'YYYY-MM-DD', or "" — the laboratory-event namespace ONLY.
+
+    Uses the program's single test-date chokepoint (_record_test_date_tuple), so the registry
+    APPROVAL date is never substituted here. Mixing an approval date into a PDF-metadata
+    chronology comparison would compare a registry event against a file event and call the
+    difference a signal, which is exactly the conflation the brief forbids (§3)."""
+    try:
+        t = _record_test_date_tuple(p)
+        return f"{t[0]:04d}-{t[1]:02d}-{t[2]:02d}" if t else ""
+    except Exception:
+        return ""
+
+
+def lightweight_scan_pdf(reg, path, source_url="", test_date_iso=""):
+    """§2/§7 — the cheap per-COA pass: hash -> cheap metadata -> fingerprint -> continue.
+
+    Called from the normal ingestion path for every successfully retrieved PDF. Thread-safe.
+    Returns the record, or None when nothing could be read. NEVER raises into the scan: a COA
+    that cannot be fingerprinted is counted as 'metadata unavailable', not as a failure and not
+    as a suspicious signal."""
+    reg = (reg or "").strip()
+    if not reg or not path:
+        return None
+    try:
+        sha = _sha256_file(path)
+        if not sha:
+            with _LW_LOCK:
+                _LW_STATS["scanned"] += 1
+                _LW_STATS["metadata_unavailable"] += 1
+            return None
+        store, regs = _load_lightweight_store()
+        ckey = f"{sha}:v{LIGHTWEIGHT_PARSER_VERSION}"
+        with _LW_LOCK:
+            _LW_STATS["scanned"] += 1
+            cached = store.get(ckey)
+            prior = list(regs.get(reg) or [])
+        # §7 — reuse by SHA-256: these exact bytes have already been fingerprinted.
+        if cached:
+            rec = dict(cached)
+            rec["reused_by_sha"] = True
+            with _LW_LOCK:
+                _LW_STATS["reused_by_sha"] += 1
+                _LW_STATS["metadata_read"] += 1
+        else:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            rec = _cheap_pdf_metadata(raw)
+            rec.update({"sha256": sha, "sha256_short": sha[:16], "file_bytes": len(raw),
+                        "parser_version": LIGHTWEIGHT_PARSER_VERSION, "reused_by_sha": False})
+            # Signature arithmetic only when a /ByteRange actually exists — the validator
+            # returns immediately otherwise, so this stays cheap across 11,000+ documents.
+            if rec.get("has_signature") or rec.get("signature_byteranges"):
+                sig = validate_pdf_signatures(raw)
+                rec["post_signing_modification"] = sig.get("post_signing_modification")
+                rec["signature_determination"] = sig.get("determination_basis")
+                rec["signature_count"] = sig.get("signature_count", 0)
+                rec["cryptographic_digest_check"] = sig.get("cryptographic_digest_check")
+            else:
+                rec["post_signing_modification"] = "no_signature_present"
+                rec["signature_count"] = 0
+            del raw
+            with _LW_LOCK:
+                store[ckey] = rec
+                _LW_STATS["metadata_read"] += 1
+                if rec.get("signature_count"):
+                    _LW_STATS["signatures_found"] += 1
+                if rec.get("post_signing_modification") == "content_appended_after_signed_range":
+                    _LW_STATS["post_signing_determined"] += 1
+        # ---- §3: let metadata nominate a case; ---- §4: preserve a CHANGED version, never overwrite
+        signals = _lw_metadata_signals(reg, rec, prior, test_date_iso)
+        known = {v.get("sha256") for v in prior if v.get("sha256")}
+        is_change = bool(known) and sha not in known
+        stored_flag = False
+        if is_change:
+            # The bytes differ from every version already on file: preserve THESE bytes
+            # hash-addressed (preserve_original_pdf never overwrites an earlier original).
+            try:
+                _sha2, _kept = preserve_original_pdf(reg, src_path=path, source_url=source_url)
+                stored_flag = bool(_kept)
+            except Exception:
+                stored_flag = False
+            with _LW_LOCK:
+                _LW_STATS["hash_changes"] += 1
+                if stored_flag:
+                    _LW_STATS["new_versions_preserved"] += 1
+        with _LW_LOCK:
+            vers = regs.setdefault(reg, [])
+            if sha not in {v.get("sha256") for v in vers}:
+                vers.append({
+                    "sha256": sha, "stored": stored_flag,
+                    "first_seen": datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+                    "source_url": source_url, "file_bytes": rec.get("file_bytes"),
+                    "info": rec.get("info") or {}, "xmp": rec.get("xmp") or {},
+                })
+            if signals:
+                _LW_STATS["nominated"] += 1
+                _LW_SIGNALS.append({"registration_number": reg, "sha256": sha,
+                                    "source_url": source_url,
+                                    "acquired_at_local": datetime.datetime.fromtimestamp(
+                                        os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S"),
+                                    "test_date": test_date_iso,
+                                    "signals": signals,
+                                    "signal_names": sorted({s["signal"] for s in signals})})
+        return rec
+    except Exception:
+        with _LW_LOCK:
+            _LW_STATS["scan_errors"] += 1
+            _LW_STATS["metadata_unavailable"] += 1
+        return None
+
+
+def lightweight_nominated_regs():
+    """Registration numbers the LIGHTWEIGHT metadata pass nominated for deep forensics (§3)."""
+    with _LW_LOCK:
+        return sorted({s["registration_number"] for s in _LW_SIGNALS if s.get("registration_number")})
+
+
+def lightweight_scan_stats():
+    """Counters for the Document Forensics summary (§8). Copy, so callers cannot mutate them."""
+    with _LW_LOCK:
+        d = dict(_LW_STATS)
+        d["signal_breakdown"] = dict(Counter(
+            s for rec in _LW_SIGNALS for s in rec.get("signal_names") or []).most_common())
+        d["nominated_regs"] = sorted({s["registration_number"] for s in _LW_SIGNALS})
+    return d
+
+
+def lightweight_signal_rows():
+    """Flat rows for the metadata-review-candidates CSV export."""
+    rows = []
+    with _LW_LOCK:
+        recs = list(_LW_SIGNALS)
+    for r in recs:
+        for s in r.get("signals") or []:
+            rows.append({"registration_number": r.get("registration_number", ""),
+                         "sha256": r.get("sha256", ""),
+                         "test_date": r.get("test_date", ""),
+                         "acquired_at_local": r.get("acquired_at_local", ""),
+                         "signal": s.get("signal", ""),
+                         "objective_statement": s.get("statement", ""),
+                         "caveat": s.get("caveat", ""),
+                         "earlier_version_bytes_preserved": s.get(
+                             "bytes_of_earlier_version_preserved", ""),
+                         "source_url": r.get("source_url", "")})
+    return rows
+
+
 def extract_pdf_forensics(reg, store=None, raw_path=None, source_url=""):
     """DEEP forensic metadata for ONE preserved COA PDF. Offline; no network, no OCR.
 
@@ -12818,22 +13502,11 @@ def extract_pdf_forensics(reg, store=None, raw_path=None, source_url=""):
     try:
         with open(path, "rb") as f:
             raw = f.read()
-        m = re.match(rb"%PDF-(\d+\.\d+)", raw[:32])
-        if m:
-            rec["pdf_version"] = m.group(1).decode("ascii", "replace")
-        rec["startxref_count"] = raw.count(b"startxref")
-        rec["eof_count"] = raw.count(b"%%EOF")
-        # An incrementally-updated PDF appends a new body+xref+trailer: >1 startxref/EOF pair.
-        rec["incremental_updates"] = max(0, min(rec["startxref_count"], rec["eof_count"]) - 1)
-        rec["has_signature"] = bool(re.search(rb"/Type\s*/Sig|/SubFilter\s*/adbe|/ETSI\.CAdES", raw))
-        rec["signature_byteranges"] = len(re.findall(rb"/ByteRange", raw))
-        rec["has_embedded_files"] = bool(re.search(rb"/EmbeddedFile|/Filespec", raw))
-        rec["annotation_objects"] = len(re.findall(rb"/Annots", raw))
-        for k, pat in _XMP_PATTERNS.items():
-            mm = re.search(pat, raw)
-            if mm:
-                rec["xmp"][k] = _clean_meta(mm.group(1).decode("utf-8", "replace"))
-        rec["xmp_present"] = bool(rec["xmp"]) or bool(re.search(rb"<x:xmpmeta", raw))
+        # V18.8.1 — ONE definition of what the bytes say: the lightweight pass and this deep pass
+        # share _cheap_pdf_metadata, so they can never disagree about hash/dates/XMP/signature
+        # structure. The deep pass then ADDS what the lightweight pass deliberately skips
+        # (pdfplumber Info dictionary, page count, normalized content hash).
+        rec.update(_cheap_pdf_metadata(raw))
         # V18.7: validate every signature's declared /ByteRange against the real bytes, so
         # post-signing modification is DETERMINED rather than merely suspected.
         rec["signatures"] = validate_pdf_signatures(raw)
@@ -13677,9 +14350,57 @@ def build_conflict_forensics(cases, session=None, allow_network=True, max_cases=
     except Exception:
         pass
     stats["pending_queued"] = len(deferred)
+    # ══ V18.8.1 §3 — METADATA-NOMINATED DEEP PASS ══
+    # The lightweight pass can nominate a document on metadata alone (a changed hash against a
+    # preserved version, diverging PDF/XMP chronology, a changed Producer or DocumentID between
+    # versions, content outside a signed byte range). Those documents are routed to THIS deep
+    # engine here, so metadata is no longer examined only after an analytical conflict has already
+    # been found. A document nominated this way has no comparison partner, so what is produced is
+    # the full single-document metadata record and chronology -- never a conflict case, and never
+    # counted as one.
+    meta_out = []
+    try:
+        already = {reg for c in out for reg in (c.get("documents") or {})}
+        for reg in lightweight_nominated_regs()[:max_cases]:
+            if reg in already:
+                stats["metadata_nominated_already_examined"] = \
+                    stats.get("metadata_nominated_already_examined", 0) + 1
+                continue
+            d = extract_pdf_forensics(reg, store=store, source_url="")
+            stats["metadata_nominated_examined"] = stats.get("metadata_nominated_examined", 0) + 1
+            if d.get("reused_from_store"):
+                stats["reused_from_store"] += 1
+            stats["docs_available" if d.get("available") else "docs_missing"] += 1
+            if d.get("available"):
+                stats["metadata_fields_extracted"] += len(d.get("info") or {}) + len(d.get("xmp") or {})
+                if d.get("signature_count"):
+                    stats["signed_documents"] += 1
+                if d.get("post_signing_modification") == "content_appended_after_signed_range":
+                    stats["post_signing_modification_detected"] += 1
+            meta_out.append({"registration_number": reg, "trigger": "metadata_nominated",
+                             "document": d,
+                             "caveat": ("nominated by FILE metadata only. This is a review lead "
+                                        "about the document; it does not establish that any test "
+                                        "result was altered, by whom, or why.")})
+    except Exception as e:
+        stats["metadata_nominated_error"] = type(e).__name__
+    stats["metadata_nominated_cases"] = len(meta_out)
+    _save_forensic_store(store)
+    _save_forensic_manifest(manifest)
     stats["store_entries"] = len(store)
     stats["manifest_registrations"] = len(manifest)
     stats["manifest_versions"] = sum(len(v.get("versions") or []) for v in manifest.values())
+    # Keep only a compact, serializable summary in stats -- the full deep records stay out of any
+    # JSON diagnostic so a metadata-nominated pass can never bloat the run audit.
+    stats["metadata_nominated_summary"] = [
+        {"registration_number": r["registration_number"],
+         "available": bool((r.get("document") or {}).get("available")),
+         "sha256_short": (r.get("document") or {}).get("sha256_short", ""),
+         "pdf_version": (r.get("document") or {}).get("pdf_version"),
+         "incremental_updates": (r.get("document") or {}).get("incremental_updates"),
+         "post_signing_modification": (r.get("document") or {}).get("post_signing_modification", ""),
+         "unavailable_reason": (r.get("document") or {}).get("reason", "")}
+        for r in meta_out]
     return out, stats
 
 
@@ -13832,6 +14553,211 @@ def _apply_identity_coherence(findings):
             f["change_label"] = (f.get("change_label") or "") +                 " — lot identity NOT corroborated (order/sample number only)"
             f["timeline"] = (f.get("timeline") or "") + " " + reason + "."
     return findings
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════
+# V18.8.1 — CANONICAL CASE RECONCILIATION  (change-brief §1, §5, §6)
+#
+# THE PROBLEM THIS FIXES. The detector could prove that a candidate was an identity-matching
+# error — different physical lots that merely share a laboratory order/sample number — and the
+# case would still be counted and displayed elsewhere as a "multiple/conflicting COA record".
+# The cover counter, the executive summary, the forensics table, the self-audit and the CSV
+# exports each recomputed their own total from the raw case list, so they could disagree with
+# the adjudication and with each other.
+#
+# THE FIX IS AT THE DATA MODEL, NOT IN THE PROSE. Every case is assigned exactly ONE final
+# adjudicated class here, once. Every section then reads its counts from this one object. No
+# section recomputes a conflict total from the raw list, and no sentence is patched after the
+# report is generated.
+#
+# Once a candidate is proven to be different physical lots it is NOT a conflicting COA, NOT a
+# same-lot retest, NOT a pass/fail conflict and NOT a multiple-COA alert. It stays visible in a
+# clearly labeled "rejected identity match / matching-system diagnostic" subsection, because the
+# matching system's own error rate is worth publishing — but it is never counted as a finding
+# about the product.
+# ══════════════════════════════════════════════════════════════════════════════════════
+
+# The final taxonomy. Exactly one applies to each case, and they partition the candidate set.
+CASE_CLASS_LABELS = {
+    "true_same_lot_conflict": "Confirmed same-lot analytical conflict",
+    "true_same_lot_metadata_only": "Same confirmed lot — metadata-only difference",
+    "within_document_inconsistency": "Within-document inconsistency (single COA)",
+    "rejected_identity_match": "Rejected identity match — NOT the same physical lot",
+    "unresolved_identity": "Unresolved identity — same-lot status not established",
+    "parser_error_suspected": "Suspected parser/extraction artifact",
+}
+# Classes that are findings ABOUT A PRODUCT. The rest are diagnostics about the matching or
+# parsing system and must never be counted as conflicting-COA findings.
+PRODUCT_FINDING_CLASSES = ("true_same_lot_conflict", "true_same_lot_metadata_only",
+                           "within_document_inconsistency")
+
+
+def finalize_case_class(f):
+    """ONE case -> ONE final adjudicated class. The single place this decision is made.
+
+    Precedence is deliberate: a within-document inconsistency is not a cross-record identity
+    question at all; a suspected parser artifact must not be promoted to a conflict; and a
+    contradicted or uncorroborated identity outranks whatever the value comparison said, because
+    comparing results across two different physical lots is meaningless regardless of how far
+    apart the numbers are."""
+    if (f or {}).get("kind") == "within-document":
+        return "within_document_inconsistency"
+    cc = (f or {}).get("change_class") or ""
+    if cc == "parser_error_suspected":
+        return "parser_error_suspected"
+    verdict = (f or {}).get("identity_verdict") or ""
+    if verdict == "lot_contradicted":
+        return "rejected_identity_match"
+    if verdict in ("order_id_only", "insufficient"):
+        return "unresolved_identity"
+    if verdict == "lot_confirmed":
+        return "true_same_lot_metadata_only" if cc == "metadata_only" else "true_same_lot_conflict"
+    # A cross-record case that never got an identity verdict has NOT been shown to be one lot.
+    # It is unresolved, never a confirmed conflict: silence is not corroboration.
+    return "unresolved_identity"
+
+
+def apply_final_case_classes(cases):
+    """Stamp every case with its final class + label. Idempotent; safe to call more than once."""
+    for f in (cases or []):
+        cls = finalize_case_class(f)
+        f["final_case_class"] = cls
+        f["final_case_label"] = CASE_CLASS_LABELS.get(cls, cls)
+        f["is_product_finding"] = cls in PRODUCT_FINDING_CLASSES
+        # A rejected identity match can never carry a pass/fail reversal claim: the two records
+        # are not the same physical lot, so there is nothing for a status to have reversed on.
+        if cls in ("rejected_identity_match", "unresolved_identity", "parser_error_suspected"):
+            f["fail_then_pass"] = False
+    return cases
+
+
+def build_case_reconciliation(cases, forensic_stats=None, lightweight_stats=None):
+    """THE canonical reconciliation object (§5). Every public and technical section reads from it.
+
+    Returns a dict of finalized counters plus the per-class case lists, so no caller ever needs to
+    re-derive a total by filtering the raw list."""
+    cases = apply_final_case_classes(list(cases or []))
+    fstat = dict(forensic_stats or {})
+    lw = dict(lightweight_stats or {})
+    by_class = {k: [] for k in CASE_CLASS_LABELS}
+    for f in cases:
+        by_class.setdefault(f["final_case_class"], []).append(f)
+
+    true_conf = by_class["true_same_lot_conflict"]
+    true_meta = by_class["true_same_lot_metadata_only"]
+    rejected = by_class["rejected_identity_match"]
+    unresolved = by_class["unresolved_identity"]
+    within = by_class["within_document_inconsistency"]
+    parser = by_class["parser_error_suspected"]
+
+    reversals = [c for c in true_conf
+                 if c.get("fail_then_pass") or c.get("change_class") == "compliance_changed"]
+
+    r = {
+        # ---- candidate accounting -------------------------------------------------------
+        "candidate_cases": len(cases),
+        "candidate_identity_matches": len(true_conf) + len(true_meta) + len(rejected) + len(unresolved),
+        # ---- adjudicated outcomes -------------------------------------------------------
+        "true_same_lot_cases": len(true_conf) + len(true_meta),
+        "true_same_lot_conflicts": len(true_conf),
+        "metadata_only_same_lot": len(true_meta),
+        "pass_fail_reversals": len(reversals),
+        "rejected_identity_matches": len(rejected),
+        "unresolved_identity_cases": len(unresolved),
+        "within_document_inconsistencies": len(within),
+        "parser_artifacts_suspected": len(parser),
+        # ---- what is a product finding vs a system diagnostic ---------------------------
+        "product_findings": sum(1 for c in cases if c.get("is_product_finding")),
+        "system_diagnostics": sum(1 for c in cases if not c.get("is_product_finding")),
+        # ---- forensic accounting (§5: examined == resolved + unresolved) ----------------
+        "forensic_examined": int(fstat.get("cases_examined", 0) or 0),
+        "forensic_unresolved": int(fstat.get("unresolved_cases", 0) or 0),
+        "forensic_queued": int(fstat.get("pending_queued", 0) or 0),
+        "signatures_found": int(fstat.get("signed_documents", 0) or 0),
+        "post_signing_modification_determined": int(
+            fstat.get("post_signing_modification_detected", 0) or 0),
+        # ---- lightweight metadata pass (§8) --------------------------------------------
+        "lightweight_scanned": int(lw.get("scanned", 0) or 0),
+        "lightweight_metadata_read": int(lw.get("metadata_read", 0) or 0),
+        "lightweight_metadata_unavailable": int(lw.get("metadata_unavailable", 0) or 0),
+        "lightweight_reused_by_sha": int(lw.get("reused_by_sha", 0) or 0),
+        "lightweight_hash_changes": int(lw.get("hash_changes", 0) or 0),
+        "lightweight_new_versions_preserved": int(lw.get("new_versions_preserved", 0) or 0),
+        "metadata_triggered_candidates": int(lw.get("nominated", 0) or 0),
+        "lightweight_signatures_found": int(lw.get("signatures_found", 0) or 0),
+        "lightweight_post_signing_determined": int(lw.get("post_signing_determined", 0) or 0),
+        "metadata_signal_breakdown": dict(lw.get("signal_breakdown") or {}),
+    }
+    # Cases the ANALYTICAL detector nominated = every candidate case it produced. Cases the
+    # METADATA pass nominated are counted separately and are not a subset of the above.
+    r["analytical_conflict_triggered_candidates"] = r["candidate_cases"]
+    r["forensic_resolved"] = max(0, r["forensic_examined"] - r["forensic_unresolved"])
+    r["by_class"] = {k: len(v) for k, v in by_class.items()}
+    r["cases_by_class"] = by_class
+    return r
+
+
+def reconciliation_violations(r):
+    """§5 — the equalities that must hold. Returns a list of human-readable violations.
+
+    These are accounting identities, not heuristics: if one fails, two sections of the report
+    would disagree, which is the defect this whole mechanism exists to prevent."""
+    v = []
+    if r["true_same_lot_conflicts"] != r["by_class"]["true_same_lot_conflict"]:
+        v.append(f"true_same_lot_conflicts ({r['true_same_lot_conflicts']}) != finalized cases "
+                 f"classified true same-lot conflict ({r['by_class']['true_same_lot_conflict']})")
+    if r["pass_fail_reversals"] > r["true_same_lot_conflicts"]:
+        v.append(f"pass_fail_reversals ({r['pass_fail_reversals']}) > true_same_lot_conflicts "
+                 f"({r['true_same_lot_conflicts']}) — a reversal must be a confirmed same-lot conflict")
+    if r["true_same_lot_cases"] != r["true_same_lot_conflicts"] + r["metadata_only_same_lot"]:
+        v.append("true_same_lot_cases != true_same_lot_conflicts + metadata_only_same_lot")
+    expect = (r["true_same_lot_cases"] + r["rejected_identity_matches"]
+              + r["unresolved_identity_cases"])
+    if r["candidate_identity_matches"] != expect:
+        v.append(f"candidate_identity_matches ({r['candidate_identity_matches']}) != "
+                 f"true_same_lot_cases + rejected_identity_matches + unresolved_identity_cases ({expect})")
+    total = sum(r["by_class"].values())
+    if r["candidate_cases"] != total:
+        v.append(f"candidate_cases ({r['candidate_cases']}) != sum of the finalized classes ({total}) "
+                 "— the taxonomy does not partition the candidate set")
+    # A rejected identity match must not appear anywhere inside the true-conflict set.
+    for c in r["cases_by_class"]["rejected_identity_match"]:
+        if c.get("is_product_finding"):
+            v.append("a rejected identity match is flagged as a product finding")
+            break
+        if c.get("fail_then_pass"):
+            v.append("a rejected identity match still carries fail_then_pass")
+            break
+    if r["forensic_examined"] < r["forensic_unresolved"]:
+        v.append(f"forensic_unresolved ({r['forensic_unresolved']}) > forensic_examined "
+                 f"({r['forensic_examined']})")
+    if r["lightweight_metadata_read"] + r["lightweight_metadata_unavailable"] > r["lightweight_scanned"]:
+        v.append("lightweight metadata_read + metadata_unavailable exceeds documents scanned")
+    return v
+
+
+def enforce_case_reconciliation(r, fatal=True):
+    """Gate the report on the §5 identities. A violation means two sections would contradict each
+    other, so the default is to ABORT rather than publish a self-contradicting report."""
+    v = reconciliation_violations(r)
+    if not v:
+        print(f"  CASE RECONCILIATION: OK — {r['candidate_cases']} candidate case(s): "
+              f"{r['true_same_lot_conflicts']} confirmed same-lot conflict(s), "
+              f"{r['rejected_identity_matches']} rejected identity match(es), "
+              f"{r['unresolved_identity_cases']} unresolved, "
+              f"{r['pass_fail_reversals']} pass/fail reversal(s).")
+        return True
+    print("\n" + "=" * 74)
+    print("  CASE RECONCILIATION FAILURE — report sections would contradict each other:")
+    for x in v:
+        print(f"    - {x}")
+    if fatal:
+        print("  FAIL - RECONCILIATION ERROR - report NOT generated.")
+        print("=" * 74)
+        sys.exit(2)
+    print("  WARNING: continuing without aborting (fatal=False).")
+    print("=" * 74)
+    return False
 
 
 def _cfp_test_tuple(cfp):
@@ -15971,11 +16897,34 @@ def main():
     src_metrics["forensic_docs_missing"] = forensic_stats["docs_missing"]
     src_metrics["conflict_fingerprints_in_store"] = len(conflict_store)
     src_metrics["conflict_fingerprints_added_this_run"] = cfp_new
-    src_metrics["coa_conflict_records"] = len(coa_conflicts)                          # PUBLISHED (in-window)
+    # ══ V18.8.1 §1/§5 — ONE canonical reconciliation object, built ONCE, read by every section ══
+    # Nothing below recomputes a conflict total by filtering the raw case list. A case proven to be
+    # different physical lots is adjudicated out of every conflict counter here, at the data model,
+    # so the cover, the executive summary, the forensics table, the self-audit, the narrative and
+    # the CSV exports cannot disagree with the adjudication or with each other.
+    _lw_stats = lightweight_scan_stats()
+    case_recon = build_case_reconciliation(coa_conflicts, forensic_stats, _lw_stats)
+    enforce_case_reconciliation(case_recon, fatal=True)
+    forensic_stats["case_reconciliation"] = {k: v for k, v in case_recon.items()
+                                             if k != "cases_by_class"}
+    forensic_stats["lightweight"] = _lw_stats
+    _save_lightweight_store()
+
+    # PUBLISHED conflict counters now mean CONFIRMED SAME-LOT cases only. The raw candidate total
+    # is kept under its own name so nothing is hidden -- it is just no longer called a conflict.
+    src_metrics["coa_conflict_candidates"] = case_recon["candidate_cases"]
+    src_metrics["coa_conflict_records"] = case_recon["true_same_lot_conflicts"]       # PUBLISHED (in-window)
+    src_metrics["coa_conflict_same_lot_cases"] = case_recon["true_same_lot_cases"]
+    src_metrics["coa_conflict_metadata_only"] = case_recon["metadata_only_same_lot"]
+    src_metrics["coa_conflict_rejected_identity"] = case_recon["rejected_identity_matches"]
+    src_metrics["coa_conflict_unresolved_identity"] = case_recon["unresolved_identity_cases"]
     src_metrics["coa_conflict_records_cross_run_total"] = len(_coa_conflicts_all)     # cross-run (not this window)
-    src_metrics["coa_conflict_critical"] = sum(1 for c in coa_conflicts if c["severity"] == "Critical")
-    src_metrics["coa_conflict_high"] = sum(1 for c in coa_conflicts if c["severity"] == "High")
-    src_metrics["coa_conflict_fail_then_pass"] = sum(1 for c in coa_conflicts if c.get("fail_then_pass"))
+    _true = case_recon["cases_by_class"]["true_same_lot_conflict"]
+    src_metrics["coa_conflict_critical"] = sum(1 for c in _true if c["severity"] == "Critical")
+    src_metrics["coa_conflict_high"] = sum(1 for c in _true if c["severity"] == "High")
+    src_metrics["coa_conflict_fail_then_pass"] = case_recon["pass_fail_reversals"]
+    src_metrics["metadata_triggered_candidates"] = case_recon["metadata_triggered_candidates"]
+    src_metrics["lightweight_coas_scanned"] = case_recon["lightweight_scanned"]
     if source_mismatches:
         print(f"  COA SOURCE AUDIT: excluded {len(source_mismatches)} product(s) whose flagged value "
               "could not be re-verified in their own linked COA -> COA Source Mismatch Review queue.")
@@ -16728,6 +17677,9 @@ def main():
                sb6_rows=sb6_rows,
                coa_conflicts=coa_conflicts, src_metrics=src_metrics,
                coa_forensics=coa_forensics, forensic_stats=forensic_stats,
+               # V18.8.1 §1/§5 — the ONE canonical reconciliation object. Every section that
+               # states a conflict/candidate/reversal count reads it from here.
+               case_recon=case_recon,
                format_holds=format_holds, fmt_year_rows=fmt_year_rows, conf_mix=dict(conf_mix),
                fail_reasons=fail_reasons, warn_reasons=warn_reasons,
                accounting=dict(window=len(products), scanned_this_run=len(all_results),
@@ -16842,11 +17794,24 @@ def main():
               f"→ {_ONLINE_FALLBACK_STATS['recovered_with_data']} recovered measurements, "
               f"{_ONLINE_FALLBACK_STATS['still_empty']} still empty (dead/image/suppressed)")
     if coa_conflicts:
-        _ccc = sum(1 for c in coa_conflicts if c['severity'] == 'Critical')
-        _cch = sum(1 for c in coa_conflicts if c['severity'] == 'High')
-        print(f"  Conflicting-COA review leads: {len(coa_conflicts)} "
-              f"({_ccc} Critical, {_cch} High, "
-              f"{sum(1 for c in coa_conflicts if c.get('fail_then_pass'))} earlier-fail→later-pass)")
+        # V18.8.1 §1 — the console summary reads the canonical reconciliation too, so the number
+        # printed here can never exceed or contradict what the report publishes.
+        _true_cc = (case_recon.get("cases_by_class", {}) or {}).get("true_same_lot_conflict", [])
+        _ccc = sum(1 for c in _true_cc if c['severity'] == 'Critical')
+        _cch = sum(1 for c in _true_cc if c['severity'] == 'High')
+        print(f"  Candidate COA matches examined: {case_recon['candidate_cases']} → "
+              f"CONFIRMED same-lot conflicts: {case_recon['true_same_lot_conflicts']} "
+              f"({_ccc} Critical, {_cch} High, {case_recon['pass_fail_reversals']} "
+              f"earlier-fail→later-pass)")
+        if case_recon["rejected_identity_matches"] or case_recon["unresolved_identity_cases"]:
+            print(f"    excluded as matching diagnostics (NOT product findings): "
+                  f"{case_recon['rejected_identity_matches']} rejected identity match(es) "
+                  f"(different physical lots), "
+                  f"{case_recon['unresolved_identity_cases']} unresolved identity case(s)")
+        print(f"    lightweight metadata pass: {case_recon['lightweight_scanned']:,} COA(s) scanned, "
+              f"{case_recon['lightweight_reused_by_sha']:,} reused by SHA-256, "
+              f"{case_recon['lightweight_hash_changes']} hash change(s), "
+              f"{case_recon['metadata_triggered_candidates']} metadata-triggered candidate(s)")
     print(f"  Status: {status}")
     print(f"  Elapsed {time.time()-t0:.0f}s")
     print("=" * 74)
